@@ -26,11 +26,25 @@ xcodebuild build -project ios/Mote.xcodeproj -scheme MoteIOS -configuration Debu
 
 JSON exactly: type = mote-cloud-pairing, version = 1, ticketId = lowercase UUID, claimSecret = 32–128 ASCII base64url characters. No URL/host/extra fields; service origin is trusted configuration only. Claim is short-lived, never logged. Phone must inspect preview and enter matching six-digit code from desktop. The six-digit value alone is not an authentication credential.
 
-## Release blockers / next
+## Signing and first real device — operator handoff
 
-The build identifier `com.nardo021.mote.ios.dev` is provisional, not a registered App Store identity. The coordinator and secure storage source exist but no trusted service origin, verified App ID/team, signing entitlement, live Apple exchange, real Keychain access on an iPhone, online presence, device removal/account deletion, Self-host transport or physical lock is verified. No private staging gate may ship in any binary.
+The current Xcode target has `Mote/Mote.entitlements` with the native Sign in with Apple entitlement and both build configurations reference it. This prepares signing but does not establish that Apple's registered App ID or provisioning profile has this capability.
 
-Next: verify the actual Apple Developer App ID and Sign in with Apple capability; approve a private staging access method that requires no embedded operator secret; connect and test the real login composition on a signed iPhone. Server-side authorization-code exchange/revocation and complete device management remain release gates. Do not infer real login from simulated tests or unsigned builds.
+1. In [Apple Developer Identifiers](https://developer.apple.com/account/resources/identifiers/list), register an explicit iOS App ID or confirm an existing one. Proposed permanent Bundle ID: `com.nardo021.mote.ios`; this is a proposal, not a registered identifier. Keep the Mac identity unchanged.
+2. Enable Sign in with Apple and configure it as the primary App ID if this is a standalone new app. Do not create a web Services ID just for this native flow.
+3. In Xcode, select the MoteIOS target, Signing & Capabilities, select the paid Developer team, use the exact registered Bundle ID, and let automatic signing obtain a development profile. Confirm Sign in with Apple is enabled. Do not commit certificates, profiles, private keys or personal account credentials.
+4. Build and run on a trusted iPhone. Default HomeView is still fail-closed: the Apple login UI dependency is not composed with a real Cloud origin. The first signed build is a device/signing check only, not a successful login.
+5. Provide only the registered Bundle ID and capability/signing success status to the project. The Worker must use that exact ID as APPLE_CLIENT_ID. Never publish a staging gate or embed it in the app.
+
+Apple references: [Register an App ID](https://developer.apple.com/help/account/identifiers/register-an-app-id), [Enable app capabilities](https://developer.apple.com/help/account/identifiers/enable-app-capabilities/).
+
+## Private Staging boundary
+
+The isolated Cloud Worker has not been deployed. Its example and CI configuration explicitly disable both workers.dev and Version URLs (preview_urls), with the service disabled by default. Before any real device login, review admission/revocation/rate controls and choose an operator-controlled private HTTPS access path that injects the gate server-side after authenticating each tester; no gate in client configuration or distribution. This is a design requirement, not an implemented gateway. Verify routes, bindings and real Apple audience before activation. No change to mote-rc.
+
+## CI evidence and remaining gates
+
+CI #63: all 21 Swift tests passed, other nine jobs passed, but the selected Xcode 26.1.1 lacked a matching iOS runtime on the runner (installed 26.2/26.4/26.5). The iOS job now explicitly selects Xcode 26.5 with matching simulator SDK; new CI must prove Debug and Release compilation. macOS job remains unchanged. No real signed iPhone build, live Apple exchange, production origin, device presence, account removal, Apple authorization-code revocation, Self-host transport or physical lock has been verified.
 
 ## Historical reference
 
