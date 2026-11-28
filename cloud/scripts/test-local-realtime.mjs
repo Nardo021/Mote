@@ -255,11 +255,17 @@ async function runWindowsClient() {
   const child = spawn("dotnet", [
     "test", "windows/tests/Mote.Windows.IntegrationTests/Mote.Windows.IntegrationTests.csproj",
     "--configuration", "Release", "--filter", "FullyQualifiedName~CloudWorkerdEndToEndTests", "--verbosity", "normal",
+    "--results-directory", state, "--logger", "trx;LogFileName=cloud-windows-e2e.trx",
   ], { cwd: root, env: { ...env, MOTE_CLOUD_E2E_ORIGIN: "https://127.0.0.1:" + proxy.address().port + "/",
     MOTE_CLOUD_E2E_PIN: pin, MOTE_CLOUD_E2E_OWNER_TOKEN: tokenA, MOTE_CLOUD_E2E_OTHER_TOKEN: tokenB },
     stdio: "inherit" });
   const [code] = await once(child, "exit");
   assert.equal(code, 0, "Windows Cloud integration failed");
+  // dotnet test can exit zero when a filter matches no tests. Require actual
+  // test execution evidence before emitting the success marker.
+  const trx = readFileSync(join(state, "cloud-windows-e2e.trx"), "utf8");
+  assert.match(trx, /<UnitTestResult\b[^>]*testName="[^"]*CloudWorkerdEndToEndTests\.PairApproveAuthenticateLockDisconnectAndRevoke"[^>]*outcome="Passed"/);
+
   console.log("CLOUD_WINDOWS_WORKER_TLS_PASS: pairing, approved identity, WSS, lock result, offline, revoke");
 }
 
