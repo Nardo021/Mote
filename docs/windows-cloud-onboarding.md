@@ -8,11 +8,12 @@ Baseline: CI #76, c8d8204da97bbd3410d764af2f627ea82d29ef22. The deployed disable
 - Generate a fresh Cloud device UUID per pairing attempt, plus independent random 256-bit device credential and polling proof. Create submits SHA-256 digests, poll submits polling proof in body; QR matches iOS exact JSON contract. The display code is checked against server derivation.
 - Save the approved identity and credential as one origin-scoped Credential Manager entry in me.yanze.mote/cloud/<origin SHA-256>. Read-back verification, no overwrite of a different or unreadable identity. Legacy Self-host TargetName and settings remain unchanged.
 - No concrete service origin, staging gate, Access service token, internal secret, real native lock, QR renderer, WPF composition or real WSS handshake yet. The origin helper only defines WSS routing. Test fakes exercise the contract; CI is required.
-- Pending proof is in memory only. On process exit or uncertain create/approval, the server ticket/device can outlive the client; do not automatically re-pair an existing device or claim cancel/revoke. The next implementation must add crash recovery and server-side authenticated cancel/removal before wiring this to the UI. Do not use the current coordinator for actual enrollment. The existing app still starts in its unchanged Self-host mode.
+- Pending proofs are saved/read back in the same origin-scoped Credential Manager item before displaying QR. Restart polls before resuming display or promoting approval. Terminal server rejection/expiry clears pending; network uncertainty preserves it. Approval replaces the pending item without intermediate deletion. Lost create response before QR exposure can leave an unclaimable ticket until expiry. Real Credential Manager crash behavior still needs hardware verification.
+- POST /cloud/v1/pairings/:ticketId/cancel requires polling proof and atomically rejects only unexpired pending tickets; if approval wins, preserve approved identity. Owner-authorized device removal/revocation remains outstanding. The deployed disabled Worker does not yet contain cancellation. Do not enroll real devices; current app still uses Self-host.
 
 ## Next
 
-Wire explicit mode/identity separation into settings and agent composition only after reviewed crash recovery semantics. QR renderer, pairing display/poll UI, independent Cloud WSS transport (Bearer on upgrade and matching first frame), generation fencing, error states and workerd integration tests. No published service origin until protected HTTPS ingress is verified.
+Review recovery/cancellation and test failure boundaries, then wire explicit mode/identity separation into settings and agent composition. QR renderer, pairing display/poll UI, independent Cloud WSS transport (Bearer on upgrade and matching first frame), generation fencing, error states and workerd integration tests. No published service origin until protected HTTPS ingress is verified.
 
 ## Private ingress boundary
 

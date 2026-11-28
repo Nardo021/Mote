@@ -249,6 +249,9 @@ test("desktop creates QR; signed-in iOS user previews and approves; only owner s
       claimSecret, confirmedCode: verificationCode,
     }, a.accessToken);
     assert.deepEqual(approved, { status: 200, body: { status: "approved" } });
+    assert.deepEqual(await request(`/cloud/v1/pairings/${ticketId}/cancel`, "POST", {
+      pollSecret: desktop.pollSecret,
+    }), { status: 200, body: { status: "approved" } });
     assert.equal((await request(`/cloud/v1/pairings/${ticketId}/status`, "POST", {
       pollSecret: desktop.pollSecret,
     })).body.status, "approved");
@@ -429,5 +432,27 @@ test("real D1 counts trigger INSERT as a second change; approval still returns s
         .get(desktop.registration.deviceId) as { n: number }).n,
       1,
     );
+  } finally { raw.close(); }
+});
+
+test("desktop cancellation requires polling proof and prevents later approval", async () => {
+  const { raw, request, signIn } = harness();
+  try {
+    const { login } = await signIn("cancel-owner");
+    const desktop = desktopRegistration("77777777-7777-4777-8777-777777777777");
+    const created = await request("/cloud/v1/pairings", "POST", desktop.registration);
+    assert.equal(created.status, 201);
+    const path = "/cloud/v1/pairings/" + created.body.ticketId;
+    assert.equal((await request(path + "/cancel", "POST", { pollSecret: created.body.claimSecret })).status, 404);
+    assert.deepEqual(await request(path + "/status", "POST", { pollSecret: desktop.pollSecret }),
+      { status: 200, body: { status: "pending" } });
+    assert.deepEqual(await request(path + "/cancel", "POST", { pollSecret: desktop.pollSecret }),
+      { status: 200, body: { status: "rejected" } });
+    assert.deepEqual(await request(path + "/cancel", "POST", { pollSecret: desktop.pollSecret }),
+      { status: 200, body: { status: "rejected" } });
+    assert.equal((await request(path + "/approve", "POST", {
+      claimSecret: created.body.claimSecret, confirmedCode: created.body.verificationCode,
+    }, login.accessToken)).status, 404);
+    assert.equal((raw.prepare("SELECT COUNT(*) AS n FROM cloud_devices").get() as { n: number }).n, 0);
   } finally { raw.close(); }
 });

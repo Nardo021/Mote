@@ -47,7 +47,8 @@ public class CloudPairingTests
         Assert.Equal(Ticket, qr.RootElement.GetProperty("ticketId").GetString());
         Assert.True(qr.RootElement.GetProperty("claimSecret").GetString() == Claim);
         Assert.Equal(CloudPairingStatus.Pending, await coordinator.PollAsync());
-        Assert.Null(saved.Value);
+        Assert.Null(store.Read());
+        Assert.NotNull(store.ReadPending());
         Assert.True(api.Registration!.PollSecretHash == CloudProof.Digest(api.PollSecret!));
         Assert.True(api.Registration.DeviceCredentialHash != api.Registration.PollSecretHash);
         Assert.False(display.QrPayload.Contains(api.PollSecret!, StringComparison.Ordinal));
@@ -65,11 +66,14 @@ public class CloudPairingTests
     public async Task FailedPersistenceNeverReportsApprovalAndCanRetryPoll()
     {
         var api = new FakeApi { Status = CloudPairingStatus.Approved };
-        var saved = new MemoryStore { Fail = true };
-        var coordinator = new CloudPairingCoordinator(api, new CloudIdentityStore(Origin, saved));
+        var saved = new MemoryStore();
+        var store = new CloudIdentityStore(Origin, saved);
+        var coordinator = new CloudPairingCoordinator(api, store);
         await coordinator.BeginAsync("PC");
+        saved.Fail = true;
         await Assert.ThrowsAsync<CredentialStoreException>(() => coordinator.PollAsync());
-        Assert.Null(saved.Value);
+        Assert.NotNull(store.ReadPending());
+        Assert.Null(store.Read());
         saved.Fail = false;
         Assert.Equal(CloudPairingStatus.Approved, await coordinator.PollAsync());
         Assert.NotNull(saved.Value);
@@ -142,6 +146,57 @@ public class CloudPairingTests
             new CloudRegistration(Ticket, "PC", new string('a', 64), new string('b', 64)), default));
     }
 
+    [Fact]
+    public async Task FailedPendingSaveNeverDisplaysQr()
+    {
+        var saved = new MemoryStore { Fail = true };
+        var coordinator = new CloudPairingCoordinator(new FakeApi(), new CloudIdentityStore(Origin, saved));
+        await Assert.ThrowsAsync<CredentialStoreException>(() => coordinator.BeginAsync("PC"));
+        Assert.Null(saved.Value);
+    }
+
+    [Fact]
+    public async Task RestartRecoversApprovedIdentityWithoutNewRegistration()
+    {
+        var saved = new MemoryStore();
+        var api = new FakeApi();
+        var first = new CloudPairingCoordinator(api, new CloudIdentityStore(Origin, saved));
+        await first.BeginAsync("PC");
+        var id = api.Registration!.DeviceId;
+        api.Status = CloudPairingStatus.Approved;
+        var store = new CloudIdentityStore(Origin, saved);
+        var restarted = new CloudPairingCoordinator(api, store);
+        Assert.Null(await restarted.ResumeDisplayAsync());
+        Assert.Equal(id, store.Read()!.DeviceId);
+        Assert.Null(store.ReadPending());
+    }
+
+    [Fact]
+    public async Task RestartCanResumePendingQrOnlyAfterPoll()
+    {
+        var api = new FakeApi();
+        var saved = new MemoryStore();
+        var first = new CloudPairingCoordinator(api, new CloudIdentityStore(Origin, saved));
+        var display = await first.BeginAsync("PC");
+        var second = new CloudPairingCoordinator(api, new CloudIdentityStore(Origin, saved));
+        Assert.True(display == await second.ResumeDisplayAsync());
+        Assert.NotNull(api.PollSecret);
+    }
+
+    [Theory]
+    [InlineData(CloudPairingStatus.Rejected)]
+    [InlineData(CloudPairingStatus.Approved)]
+    public async Task CancelRespectsServerWinner(CloudPairingStatus result)
+    {
+        var api = new FakeApi { Status = result };
+        var store = new CloudIdentityStore(Origin, new MemoryStore());
+        var coordinator = new CloudPairingCoordinator(api, store);
+        await coordinator.BeginAsync("PC");
+        Assert.Equal(result, await coordinator.CancelAsync());
+        Assert.Null(store.ReadPending());
+        Assert.Equal(result == CloudPairingStatus.Approved, store.Read() is not null);
+    }
+
     private sealed class MemoryStore : ICredentialStore
     {
         public string? Value { get; set; }
@@ -166,6 +221,8 @@ public class CloudPairingTests
             return Task.FromResult(new CloudTicket(Ticket, Claim, InvalidCode ? "bad" : CloudProof.Code(Ticket, Claim),
                 DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 300_000));
         }
+        public Task<CloudPairingStatus> CancelAsync(string ticketId, string pollSecret, CancellationToken cancellationToken) =>
+            PollAsync(ticketId, pollSecret, cancellationToken);
         public Task<CloudPairingStatus> PollAsync(string ticketId, string pollSecret, CancellationToken cancellationToken)
         {
             PollSecret = pollSecret;

@@ -148,6 +148,17 @@ export class CloudPairingRepository {
     }
   }
 
+  /** Cancel only a still-pending ticket; approval never reverses. */
+  async cancel(ticketId: string, pollSecret: string, nowMs: number):
+    Promise<"pending" | "approved" | "rejected" | "expired" | null> {
+    if (!isUuid(ticketId) || !RAW_PROOF.test(pollSecret) || !validTime(nowMs)) return null;
+    await this.db.prepare(
+      `UPDATE cloud_pairing_tickets SET status = 'rejected'
+       WHERE id = ? AND poll_secret_hash = ? AND status = 'pending' AND expires_at_ms > ?`,
+    ).bind(ticketId, sha256(pollSecret), nowMs).run();
+    return this.poll(ticketId, pollSecret, nowMs);
+  }
+
   /** Desktop-only status: authenticated by its separate 256-bit polling proof. */
   async poll(ticketId: string, pollSecret: string, nowMs: number):
     Promise<"pending" | "approved" | "rejected" | "expired" | null> {

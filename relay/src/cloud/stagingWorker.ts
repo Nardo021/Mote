@@ -204,16 +204,18 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         return created ? respond(201, created) : respond(409, { error: "pairing_unavailable" });
       }
 
-      const pairingPath = /^\/cloud\/v1\/pairings\/([a-f0-9-]{36})\/(preview|approve|status)$/.exec(url.pathname);
+      const pairingPath = /^\/cloud\/v1\/pairings\/([a-f0-9-]{36})\/(preview|approve|status|cancel)$/.exec(url.pathname);
       if (pairingPath && request.method === "POST") {
         const [, ticketId, operation] = pairingPath;
         if (!ticketId) return respond(404, { error: "not_found" });
         const body = await jsonBody(request);
-        if (operation === "status") {
+        if (operation === "status" || operation === "cancel") {
           if (typeof body?.pollSecret !== "string") {
             return respond(400, { error: "invalid_request" });
           }
-          const status = await pairing.poll(ticketId, body.pollSecret, nowMs);
+          const status = operation === "cancel"
+            ? await pairing.cancel(ticketId, body.pollSecret, nowMs)
+            : await pairing.poll(ticketId, body.pollSecret, nowMs);
           return status ? respond(200, { status }) : respond(404, { error: "not_found" });
         }
 

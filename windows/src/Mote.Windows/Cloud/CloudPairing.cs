@@ -25,10 +25,10 @@ public sealed class CloudOrigin
     }
 
     internal Uri Create => new(Uri, "cloud/v1/pairings");
-    internal Uri Status(string ticketId)
+    internal Uri Status(string ticketId, bool cancel = false)
     {
         if (!CloudProof.IsUuid(ticketId)) throw new ArgumentException("Invalid Cloud ticket.");
-        return new Uri(Uri, $"cloud/v1/pairings/{ticketId}/status");
+        return new Uri(Uri, $"cloud/v1/pairings/{ticketId}/{(cancel ? "cancel" : "status")}");
     }
     public Uri DeviceSocket(string deviceId)
     {
@@ -69,6 +69,7 @@ internal interface ICloudPairingTransport
 {
     Task<CloudTicket> CreateAsync(CloudRegistration registration, CancellationToken cancellationToken);
     Task<CloudPairingStatus> PollAsync(string ticketId, string pollSecret, CancellationToken cancellationToken);
+    Task<CloudPairingStatus> CancelAsync(string ticketId, string pollSecret, CancellationToken cancellationToken);
 }
 
 internal sealed class CloudPairingTransport : ICloudPairingTransport, IDisposable
@@ -107,9 +108,14 @@ internal sealed class CloudPairingTransport : ICloudPairingTransport, IDisposabl
                 ? ms : throw InvalidResponse());
     }
 
-    public async Task<CloudPairingStatus> PollAsync(string ticketId, string pollSecret, CancellationToken cancellationToken)
+    public Task<CloudPairingStatus> PollAsync(string ticketId, string pollSecret, CancellationToken cancellationToken) =>
+        StatusAsync(ticketId, pollSecret, false, cancellationToken);
+    public Task<CloudPairingStatus> CancelAsync(string ticketId, string pollSecret, CancellationToken cancellationToken) =>
+        StatusAsync(ticketId, pollSecret, true, cancellationToken);
+    private async Task<CloudPairingStatus> StatusAsync(string ticketId, string pollSecret, bool cancel, CancellationToken cancellationToken)
     {
-        using var body = await PostAsync(_origin.Status(ticketId), new { pollSecret }, 200, cancellationToken)
+        if (!CloudProof.IsProof(pollSecret)) throw InvalidResponse();
+        using var body = await PostAsync(_origin.Status(ticketId, cancel), new { pollSecret }, 200, cancellationToken)
             .ConfigureAwait(false);
         return StringField(body.RootElement, "status") switch
         {
@@ -178,16 +184,22 @@ internal sealed record CloudDeviceIdentity(string DeviceId, string Credential)
     public override string ToString() => "Cloud device identity";
 }
 
+internal sealed record CloudPendingIdentity(CloudTicket Ticket, string DeviceId, string DeviceCredential, string PollSecret)
+{
+    public override string ToString() => "Cloud pending identity";
+}
+
 internal sealed class CloudIdentityStore
 {
     private readonly CloudOrigin _origin;
     private readonly ICredentialStore _store;
     public CloudIdentityStore(CloudOrigin origin) : this(origin, new WindowsCredentialStore(origin.CredentialTarget)) { }
     internal CloudIdentityStore(CloudOrigin origin, ICredentialStore store) { _origin = origin; _store = store; }
-    public CloudDeviceIdentity? Read()
+
+    private (CloudDeviceIdentity? Approved, CloudPendingIdentity? Pending) ReadState()
     {
         var raw = _store.Read();
-        if (raw is null) return null;
+        if (raw is null) return (null, null);
         try
         {
             using var doc = JsonDocument.Parse(raw);
@@ -196,25 +208,65 @@ internal sealed class CloudIdentityStore
                 root.GetProperty("origin").GetString() == _origin.Uri.AbsoluteUri &&
                 root.GetProperty("deviceId").GetString() is string id && CloudProof.IsUuid(id) &&
                 root.GetProperty("credential").GetString() is string proof && CloudProof.IsProof(proof))
-                return new CloudDeviceIdentity(id, proof);
+            {
+                var state = root.TryGetProperty("state", out var kind) ? kind.GetString() : "approved";
+                if (state == "approved") return (new CloudDeviceIdentity(id, proof), null);
+                if (state == "pending" &&
+                    root.GetProperty("pollSecret").GetString() is string poll && CloudProof.IsProof(poll) && poll != proof &&
+                    root.GetProperty("ticketId").GetString() is string ticket && CloudProof.IsUuid(ticket) &&
+                    root.GetProperty("claimSecret").GetString() is string claim && CloudProof.IsProof(claim) &&
+                    root.GetProperty("verificationCode").GetString() is string code && code == CloudProof.Code(ticket, claim) &&
+                    root.GetProperty("expiresAtMs").TryGetInt64(out var expires) && expires > 0)
+                    return (null, new CloudPendingIdentity(new CloudTicket(ticket, claim, code, expires), id, proof, poll));
+            }
         }
         catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException) { }
         throw new CloudPairingException("Saved Cloud identity is unreadable. Explicit recovery required.");
     }
 
-    public void SaveApproved(CloudDeviceIdentity identity)
+    public CloudDeviceIdentity? Read() => ReadState().Approved;
+    public CloudPendingIdentity? ReadPending() => ReadState().Pending;
+
+    public void SavePending(CloudPendingIdentity pending)
     {
-        if (!CloudProof.IsUuid(identity.DeviceId) || !CloudProof.IsProof(identity.Credential))
-            throw new CloudPairingException("Invalid Cloud device identity.");
-        var existing = Read();
-        if (existing is not null && existing != identity)
-            throw new CloudPairingException("A Cloud identity already exists. Refusing replacement.");
+        var current = ReadState();
+        if (current.Approved is not null || (current.Pending is not null && current.Pending != pending))
+            throw new CloudPairingException("A Cloud identity or attempt already exists.");
         _store.Save(JsonSerializer.Serialize(new
         {
-            origin = _origin.Uri.AbsoluteUri, deviceId = identity.DeviceId, credential = identity.Credential,
+            state = "pending", origin = _origin.Uri.AbsoluteUri, deviceId = pending.DeviceId,
+            credential = pending.DeviceCredential, pollSecret = pending.PollSecret,
+            ticketId = pending.Ticket.TicketId, claimSecret = pending.Ticket.ClaimSecret,
+            verificationCode = pending.Ticket.VerificationCode, expiresAtMs = pending.Ticket.ExpiresAtMs,
+        }));
+        if (ReadPending() != pending)
+            throw new CloudPairingException("Pending Cloud identity could not be verified after saving.");
+    }
+
+    public void SaveApproved(CloudPendingIdentity pending)
+    {
+        var identity = new CloudDeviceIdentity(pending.DeviceId, pending.DeviceCredential);
+        var current = ReadState();
+        if (current.Approved == identity) return;
+        if (current.Approved is not null || current.Pending != pending)
+            throw new CloudPairingException("Cloud identity changed. Refusing replacement.");
+        _store.Save(JsonSerializer.Serialize(new
+        {
+            state = "approved", origin = _origin.Uri.AbsoluteUri, deviceId = identity.DeviceId, credential = identity.Credential,
         }));
         if (Read() != identity)
             throw new CloudPairingException("Cloud identity could not be verified after saving.");
+    }
+
+    public void ClearTerminal(CloudPendingIdentity pending)
+    {
+        var current = ReadState();
+        if (current.Approved is not null || current.Pending != pending)
+            throw new CloudPairingException("Cloud identity changed. Refusing removal.");
+        _store.Delete();
+        var after = ReadState();
+        if (after.Approved is not null || after.Pending is not null)
+            throw new CloudPairingException("Cloud pairing cleanup could not be verified.");
     }
 }
 
@@ -223,20 +275,14 @@ internal sealed record CloudPairingDisplay(string QrPayload, string Verification
     public override string ToString() => "Cloud pairing display";
 }
 
-// One attempt at a time, no background retry. An uncertain request is not a
-// success. Keep approved proof in memory until persistence is verified.
-// Cancellation is local only; the server ticket may still be approved.
+// Use one coordinator per origin in the existing single-instance Agent host.
+// Persist before exposing the claim. Never infer rejection from local expiry.
 internal sealed class CloudPairingCoordinator
 {
     private readonly ICloudPairingTransport _transport;
     private readonly CloudIdentityStore _store;
     private readonly TimeProvider _clock;
     private readonly SemaphoreSlim _mutex = new(1, 1);
-    private Pending? _pending;
-    private sealed record Pending(CloudTicket Ticket, string DeviceId, string DeviceCredential, string PollSecret)
-    {
-        public override string ToString() => "Cloud pairing attempt";
-    }
     public CloudPairingCoordinator(ICloudPairingTransport transport, CloudIdentityStore store, TimeProvider? clock = null)
     {
         _transport = transport; _store = store; _clock = clock ?? TimeProvider.System;
@@ -247,7 +293,7 @@ internal sealed class CloudPairingCoordinator
         await _mutex.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_pending is not null || _store.Read() is not null)
+            if (_store.ReadPending() is not null || _store.Read() is not null)
                 throw new CloudPairingException("Cloud pairing already exists.");
             if (string.IsNullOrWhiteSpace(deviceName) || deviceName.Length > 120 || deviceName.Trim() != deviceName)
                 throw new CloudPairingException("Invalid device name.");
@@ -262,34 +308,57 @@ internal sealed class CloudPairingCoordinator
                 ticket.VerificationCode != CloudProof.Code(ticket.TicketId, ticket.ClaimSecret) ||
                 ticket.ExpiresAtMs <= now || ticket.ExpiresAtMs > now + 330_000)
                 throw new CloudPairingException("Invalid Cloud pairing ticket.");
-            _pending = new Pending(ticket, id, device, poll);
-            return new CloudPairingDisplay(JsonSerializer.Serialize(new
-            {
-                type = "mote-cloud-pairing", version = 1, ticketId = ticket.TicketId,
-                claimSecret = ticket.ClaimSecret,
-            }), ticket.VerificationCode, ticket.ExpiresAtMs);
+            _store.SavePending(new CloudPendingIdentity(ticket, id, device, poll));
+            return Display(ticket);
         }
         finally { _mutex.Release(); }
     }
 
-    public async Task<CloudPairingStatus> PollAsync(CancellationToken cancellationToken = default)
+    public async Task<CloudPairingDisplay?> ResumeDisplayAsync(CancellationToken cancellationToken = default)
     {
         await _mutex.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var pending = _pending ?? throw new CloudPairingException("No Cloud pairing attempt.");
-            // Poll even after the local deadline: approval might have won immediately before expiry.
-            var status = await _transport.PollAsync(pending.Ticket.TicketId, pending.PollSecret, cancellationToken)
-                .ConfigureAwait(false);
-            if (status == CloudPairingStatus.Approved)
-            {
-                _store.SaveApproved(new CloudDeviceIdentity(pending.DeviceId, pending.DeviceCredential));
-                _pending = null;
-            }
-            else if (status is CloudPairingStatus.Expired or CloudPairingStatus.Rejected)
-                _pending = null;
-            return status;
+            var pending = _store.ReadPending();
+            if (pending is null) return null;
+            var status = await ResolveAsync(pending, false, cancellationToken).ConfigureAwait(false);
+            return status == CloudPairingStatus.Pending &&
+                pending.Ticket.ExpiresAtMs > _clock.GetUtcNow().ToUnixTimeMilliseconds()
+                ? Display(pending.Ticket) : null;
         }
         finally { _mutex.Release(); }
     }
+
+    public Task<CloudPairingStatus> PollAsync(CancellationToken cancellationToken = default) =>
+        TransitionAsync(false, cancellationToken);
+    public Task<CloudPairingStatus> CancelAsync(CancellationToken cancellationToken = default) =>
+        TransitionAsync(true, cancellationToken);
+
+    private async Task<CloudPairingStatus> TransitionAsync(bool cancel, CancellationToken cancellationToken)
+    {
+        await _mutex.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var pending = _store.ReadPending() ?? throw new CloudPairingException("No Cloud pairing attempt.");
+            return await ResolveAsync(pending, cancel, cancellationToken).ConfigureAwait(false);
+        }
+        finally { _mutex.Release(); }
+    }
+
+    private async Task<CloudPairingStatus> ResolveAsync(CloudPendingIdentity pending, bool cancel, CancellationToken cancellationToken)
+    {
+        var status = cancel
+            ? await _transport.CancelAsync(pending.Ticket.TicketId, pending.PollSecret, cancellationToken).ConfigureAwait(false)
+            : await _transport.PollAsync(pending.Ticket.TicketId, pending.PollSecret, cancellationToken).ConfigureAwait(false);
+        if (status == CloudPairingStatus.Approved)
+            _store.SaveApproved(pending);
+        else if (status is CloudPairingStatus.Expired or CloudPairingStatus.Rejected)
+            _store.ClearTerminal(pending);
+        return status; // Approval may win cancellation; never report a revoke.
+    }
+
+    private static CloudPairingDisplay Display(CloudTicket ticket) => new(JsonSerializer.Serialize(new
+    {
+        type = "mote-cloud-pairing", version = 1, ticketId = ticket.TicketId, claimSecret = ticket.ClaimSecret,
+    }), ticket.VerificationCode, ticket.ExpiresAtMs);
 }
