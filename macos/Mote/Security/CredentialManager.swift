@@ -4,17 +4,22 @@ actor CredentialManager {
     static let account = AppIdentity.keychainAccount
 
     private let store: any KeychainStoring
-    private let legacyStore: (any KeychainStoring)?
+    private let legacyStores: [any KeychainStoring]
 
     init(store: any KeychainStoring, legacyStore: (any KeychainStoring)? = nil) {
         self.store = store
-        self.legacyStore = legacyStore
+        self.legacyStores = legacyStore.map { [$0] } ?? []
+    }
+
+    init(store: any KeychainStoring, legacyStores: [any KeychainStoring]) {
+        self.store = store
+        self.legacyStores = legacyStores
     }
 
     static func live() -> CredentialManager {
         CredentialManager(
             store: KeychainStore(service: AppIdentity.keychainService),
-            legacyStore: KeychainStore(service: AppIdentity.legacyKeychainService)
+            legacyStores: AppIdentity.legacyKeychainServices.map { KeychainStore(service: $0) as any KeychainStoring }
         )
     }
 
@@ -22,13 +27,14 @@ actor CredentialManager {
         if let canonical = try readCredential(from: store) {
             return canonical
         }
-        guard let legacyStore else {
-            return nil
+        // Newest former identity first. A read error (e.g. ACL denial) is
+        // not "missing": propagate it rather than choosing an older secret.
+        for legacyStore in legacyStores {
+            if let legacy = try readCredential(from: legacyStore) {
+                return try migrateLegacyCredential(legacy, from: legacyStore)
+            }
         }
-        guard let legacy = try readCredential(from: legacyStore) else {
-            return nil
-        }
-        return try migrateLegacyCredential(legacy, from: legacyStore)
+        return nil
     }
 
     func save(_ credential: String) throws {
@@ -45,6 +51,12 @@ actor CredentialManager {
     }
 
     func delete() throws {
+        // Explicit credential removal covers the exact known historical items
+        // too, otherwise a subsequent load could resurrect a stale credential.
+        // Clear historical items first; an ACL failure must be reported.
+        for legacyStore in legacyStores.reversed() {
+            try legacyStore.delete(account: Self.account)
+        }
         try store.delete(account: Self.account)
         MoteLog.security.info("Device credential deleted")
     }

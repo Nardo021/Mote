@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const templatePath = join(root, "cloud", "wrangler.staging.example.jsonc");
 const outPath = join(root, "cloud", "wrangler.staging.jsonc");
+const expectedAppleAudience = "me.yanze.mote.ios";
 const expectedFiles = ["0001_core.sql", "0002_auth.sql", "0003_pairing_claim.sql"];
 const args = new Set(process.argv.slice(2));
 const allowed = new Set(["--verify-remote", "--render"]);
@@ -57,9 +58,15 @@ function templateCheck() {
   assert.equal(ciCfg.compatibility_date, cfg.compatibility_date,
     "Staging and locally tested Cloud compatibility dates must match");
   assert.equal(cfg.workers_dev, false, "Staging MUST NOT be routable by default");
+  assert.equal(cfg.preview_urls, false, "Staging MUST NOT expose Version URLs");
+  assert.equal(ciCfg.preview_urls, false, "CI must explicitly disable Version URLs");
   assert.ok(!cfg.routes && !cfg.route && !cfg.triggers, "No public routes or schedules");
   assert.equal(cfg.vars?.MOTE_CLOUD_STAGING_ENABLED, "false", "Staging must default OFF");
-  assert.equal(cfg.vars?.APPLE_CLIENT_ID, "REPLACE_WITH_REAL_IOS_BUNDLE_ID");
+  assert.equal(cfg.vars?.APPLE_CLIENT_ID, expectedAppleAudience);
+  const iosProject = readFileSync(join(root, "ios", "Mote.xcodeproj", "project.pbxproj"), "utf8");
+  const iosIDs = [...iosProject.matchAll(/PRODUCT_BUNDLE_IDENTIFIER = ([^;]+);/g)].map(match => match[1].trim());
+  assert.ok(iosIDs.length === 2 && iosIDs.every(id => id === expectedAppleAudience),
+    "iOS build configurations must match the Cloud Apple audience");
   assert.ok(!JSON.stringify(cfg).includes("MOTE_CLOUD_STAGING_GATE"));
   assert.ok(!JSON.stringify(cfg).includes("MOTE_CLOUD_INTERNAL_SECRET"));
   assert.equal(cfg.d1_databases?.length, 1);
@@ -162,10 +169,8 @@ async function main() {
   if (args.has("--render")) {
     const id = process.env.MOTE_CLOUD_STAGING_DB_ID;
     const audience = process.env.APPLE_CLIENT_ID;
-    if (!validUUID(id) || !/^[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z][A-Za-z0-9-]*){2,}$/.test(audience ?? "") ||
-        audience?.includes("example") || audience?.includes("REPLACE") ||
-        audience?.includes("testing")) {
-      throw new Error("A real iOS Apple Bundle ID must be provided");
+    if (!validUUID(id) || audience !== expectedAppleAudience) {
+      throw new Error("Render requires the exact confirmed iOS Bundle ID me.yanze.mote.ios");
     }
     if (existsSync(outPath)) throw new Error("Refusing to overwrite existing staging config");
     cfg.d1_databases[0].database_id = id;
@@ -173,6 +178,7 @@ async function main() {
     // Never enable the app or workers.dev in the rendered configuration.
     assert.equal(cfg.vars.MOTE_CLOUD_STAGING_ENABLED, "false");
     assert.equal(cfg.workers_dev, false);
+    assert.equal(cfg.preview_urls, false);
     writeFileSync(outPath, JSON.stringify(cfg, null, 2) + "\n", { flag: "wx", mode: 0o600 });
     console.log("MOTE_STAGING_PREFLIGHT_PASS: isolated disabled config generated");
   } else {

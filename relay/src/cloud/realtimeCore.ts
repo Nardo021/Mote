@@ -23,6 +23,7 @@ export type CloudSocketAttachment = {
   ownerAccountId: string;
   connectionId: string;
   openedAtMs: number;
+  upgradeCredentialHash: string;
   authenticatedDeviceId?: string;
   credentialHash?: string;
   lastHeartbeatMs?: number;
@@ -60,7 +61,8 @@ function attachmentIsValid(value: CloudSocketAttachment | null, owner: string): 
   return value !== null && value.kind === "cloud-device" &&
     isUuid(value.expectedDeviceId) && value.ownerAccountId === owner &&
     typeof value.connectionId === "string" && isUuid(value.connectionId) &&
-    Number.isSafeInteger(value.openedAtMs) && value.openedAtMs > 0;
+    Number.isSafeInteger(value.openedAtMs) && value.openedAtMs > 0 &&
+    /^[0-9a-f]{64}$/.test(value.upgradeCredentialHash ?? "");
 }
 
 /**
@@ -71,6 +73,7 @@ function attachmentIsValid(value: CloudSocketAttachment | null, owner: string): 
 export class CloudTenantRealtime {
   private readonly devices = new Map<string, CloudRealtimeSocket>();
   private readonly pending = new Map<string, Pending>();
+  private readonly closed = new WeakSet<CloudRealtimeSocket>();
 
   constructor(
     private readonly db: CloudD1Database,
@@ -80,15 +83,18 @@ export class CloudTenantRealtime {
     if (!isUuid(ownerAccountId)) throw new Error("Invalid tenant owner.");
   }
 
-  /** The WS upgrade is PROVISIONAL until a valid Protocol v1 auth frame. */
-  accept(socket: CloudRealtimeSocket, expectedDeviceId: string): void {
-    if (!isUuid(expectedDeviceId)) throw new Error("Invalid device ID.");
+  /** Upgrade credential was verified by the DO. Require the same proof in the first frame. */
+  accept(socket: CloudRealtimeSocket, expectedDeviceId: string, upgradeCredential: string): void {
+    if (!isUuid(expectedDeviceId) || !/^[A-Za-z0-9_-]{32,128}$/.test(upgradeCredential)) {
+      throw new Error("Invalid upgrade admission.");
+    }
     socket.serializeAttachment({
       kind: "cloud-device",
       expectedDeviceId,
       ownerAccountId: this.ownerAccountId,
       connectionId: randomUUID(),
       openedAtMs: this.now(),
+      upgradeCredentialHash: digest(upgradeCredential),
     });
   }
 
@@ -98,7 +104,8 @@ export class CloudTenantRealtime {
     if (!attachmentIsValid(a, this.ownerAccountId) ||
         !a.authenticatedDeviceId || !isUuid(a.authenticatedDeviceId) ||
         a.expectedDeviceId !== a.authenticatedDeviceId ||
-        !/^[0-9a-f]{64}$/.test(a.credentialHash ?? "")) {
+        !/^[0-9a-f]{64}$/.test(a.credentialHash ?? "") ||
+        a.credentialHash !== a.upgradeCredentialHash) {
       socket.close(4401, "invalid_session");
       return;
     }
@@ -121,6 +128,7 @@ export class CloudTenantRealtime {
   }
 
   async onMessage(socket: CloudRealtimeSocket, raw: string | ArrayBuffer): Promise<void> {
+    if (this.closed.has(socket)) return;
     const a = socket.deserializeAttachment();
     if (!attachmentIsValid(a, this.ownerAccountId)) {
       socket.close(4401, "invalid_session");
@@ -140,14 +148,17 @@ export class CloudTenantRealtime {
     if (!a.authenticatedDeviceId) {
       if (this.now() - a.openedAtMs > AUTH_GRACE_MS ||
           parsed.message.type !== "auth" ||
-          parsed.message.device_id !== a.expectedDeviceId) {
+          parsed.message.device_id !== a.expectedDeviceId ||
+          digest(parsed.message.credential) !== a.upgradeCredentialHash) {
         this.disconnect(socket, 4401, "invalid_credentials");
         return;
       }
       const verified = await authorizeCloudDeviceAdmission(
         this.db, a.expectedDeviceId, parsed.message.credential,
       );
-      if (!verified || verified.tenantAccountId !== this.ownerAccountId ||
+      if (this.closed.has(socket)) return;
+      if (this.now() - a.openedAtMs > AUTH_GRACE_MS ||
+          !verified || verified.tenantAccountId !== this.ownerAccountId ||
           parsed.message.actions?.includes("lock") === false) {
         this.disconnect(socket, 4401, "invalid_credentials");
         return;
@@ -168,7 +179,8 @@ export class CloudTenantRealtime {
     }
 
     if (this.devices.get(a.authenticatedDeviceId) !== socket ||
-        !(await this.matchesD1(a))) {
+        !(await this.matchesD1(a)) ||
+        this.closed.has(socket) || this.devices.get(a.authenticatedDeviceId) !== socket) {
       this.disconnect(socket, 4401, "revoked_or_superseded");
       return;
     }
@@ -202,7 +214,7 @@ export class CloudTenantRealtime {
   private onResult(socket: CloudRealtimeSocket, deviceId: string, result: CommandResultMessage): void {
     const pending = this.pending.get(result.command_id);
     if (!pending || pending.socket !== socket || pending.deviceId !== deviceId) return;
-    if (this.now() > pending.expiresAtMs) {
+    if (this.now() >= pending.expiresAtMs) {
       this.complete(result.command_id, { httpStatus: 504, status: "timeout", commandId: result.command_id });
       return;
     }
@@ -279,6 +291,7 @@ export class CloudTenantRealtime {
   }
 
   disconnect(socket: CloudRealtimeSocket, code = 1000, reason = "closed"): void {
+    this.closed.add(socket);
     const a = socket.deserializeAttachment();
     if (a?.authenticatedDeviceId && this.devices.get(a.authenticatedDeviceId) === socket) {
       this.devices.delete(a.authenticatedDeviceId);

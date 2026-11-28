@@ -14,6 +14,34 @@ final class CredentialMigrationTests: XCTestCase {
         XCTAssertEqual(try legacy.read(account: CredentialManager.account), Data("legacy-secret".utf8))
     }
 
+    func testNewestFormerIdentityWinsOverPlaceholder() async throws {
+        let canonical = InMemoryKeychainStore()
+        let previous = InMemoryKeychainStore()
+        let older = InMemoryKeychainStore()
+        try previous.save(Data("previous-secret".utf8), account: CredentialManager.account)
+        try older.save(Data("older-secret".utf8), account: CredentialManager.account)
+        let manager = CredentialManager(store: canonical, legacyStores: [previous, older])
+        let loaded = try await manager.load()
+        XCTAssertEqual(loaded, "previous-secret")
+        XCTAssertEqual(try canonical.read(account: CredentialManager.account), Data("previous-secret".utf8))
+        XCTAssertNil(try previous.read(account: CredentialManager.account))
+        XCTAssertEqual(try older.read(account: CredentialManager.account), Data("older-secret".utf8))
+        try await manager.delete()
+        let afterDelete = try await manager.load()
+        XCTAssertNil(afterDelete)
+    }
+
+    func testMissingPreviousIdentityFallsBackToPlaceholder() async throws {
+        let canonical = InMemoryKeychainStore()
+        let previous = InMemoryKeychainStore()
+        let older = InMemoryKeychainStore()
+        try older.save(Data("older-secret".utf8), account: CredentialManager.account)
+        let manager = CredentialManager(store: canonical, legacyStores: [previous, older])
+        let loaded = try await manager.load()
+        XCTAssertEqual(loaded, "older-secret")
+        XCTAssertNil(try older.read(account: CredentialManager.account))
+    }
+
     func testLegacyCredentialMovesOnlyAfterVerifiedWrite() async throws {
         let canonical = InMemoryKeychainStore()
         let legacy = InMemoryKeychainStore()

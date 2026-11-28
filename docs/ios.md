@@ -1,105 +1,51 @@
-# Mote iOS
+# Mote iOS — Cloud-first bootstrap (P1)
 
-原生 iPhone 应用**尚未进仓库**。本文记录个人使用约定，以及它如何接到已经落地的 Relay。文档中的 `relay.example.com` 是示例主机名。Mac 应用身份是 `com.nardo021.mote`。
+Updated 2026-11-28. The previous personal-only iOS design is historical, not the current product.
 
-当前 iPhone 触发方式仍是 Apple 快捷指令，见 [shortcuts.md](shortcuts.md)。
+## Implemented in the bootstrap
 
-## 目标
+- Native SwiftUI Xcode project under `ios/Mote.xcodeproj`, scheme `MoteIOS`, proposed iOS 17 minimum; iPhone only.
+- Debug-only, explicitly labeled local demo: Cloud-first entry, device list, simulated lock/Offline feedback, camera QR scanning/manual paste, preview and visual confirmation, and Advanced Self-host settings placeholder.
+- Foundation API contract and typed HTTPS adapter for challenge, Apple identity submission, refresh/logout, devices, pairing preview/approve and lock. Reject redirects, unsafe origins, invalid QR envelope and misleading HTTP command statuses. No automatic command retry. D1 active device status is NOT presence.
+- Secure session lifecycle and origin-scoped, device-only Keychain adapter. Rotation persists both tokens as one item; overlapping operations fail closed; local-only logout is distinct from confirmed remote revocation.
+- Apple login coordinator validates a one-time server challenge, sends the original nonce to AuthenticationServices (the server hashes it), correlates callback state, consumes each attempt before submitting the JWT and only installs a session after server acceptance. Eight isolated tests use fake transport; no real Apple token is fabricated or accepted locally.
+- Native SignInWithAppleButton view supports injected login/session restore/sign-out. Default HomeView has no configured login dependency, so real authentication remains disabled. The injected UI is not a completed device management flow.
+- Swift Package tests and Xcode unsigned Debug/Release simulator build in CI. CI #57 passed all 13 then-existing Swift tests and Debug build; Release failed to find a simulator destination before compiling. Explicit simulator SDK selection and runtime diagnostics have been added; a fresh CI result is required.
+- App source does not contain a real service origin, private staging gate, operator secret, or fake Apple identity. Demo UI is unavailable in Release. Real sign-in is intentionally disabled until deployment and Apple identity are verified.
 
-一台 Mac、一台 iPhone、只给自己用。
+## Run
 
-- 用付费 Apple Developer 账号在 Xcode 里装到自己的手机。
-- 不上架 App Store，也不走 TestFlight（构建大约 90 天过期，对自己更麻烦）。
-- 证书大约一年有效。日常打开不用重装。
-- 更新版本：改完代码，把 Version / Build 加一，再点一次 **Run**。同一个 Bundle ID 会覆盖旧版本。
-- 走现有 `send_command` HTTPS API，不另起命令协议。
-- 不要为了「方便」去打 `192.0.2.10` 或开发机回环地址。
+Open `ios/Mote.xcodeproj` in Xcode; select MoteIOS and an iPhone simulator. Debug → Explore demo. Demo uses no network and never locks a real device.
 
-## 为什么不是 7 天重装
-
-7 天失效属于**免费 Apple ID / Personal Team**。
-
-Xcode **Settings → Accounts** 里的 Team 必须是付费 Apple Developer Program，不能是 Personal Team。工程 Signing 选这个 Team，并勾选 Automatically manage signing。
-
-不要把 Team ID 或描述文件 UUID 提交进仓库。
-
-## 和现有系统怎么接
-
-实现后的路径：
-
-```text
-Mote iOS
-      │
-      │ POST https://relay.example.com/v1/devices/:deviceId/commands
-      │ Authorization: Bearer <send_command token>
-      │ {"action":"lock"}
-      ▼
-Mote Relay
-      │
-      │ 已认证 WebSocket
-      ▼
-Mote Agent → macOS 锁屏
+```sh
+swift test --package-path ios
+xcodebuild build -project ios/Mote.xcodeproj -scheme MoteIOS -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
 ```
 
-HTTP 形状与快捷指令相同，见 [protocol.md](protocol.md)。
+## Proposed QR contract (coordinate with desktop P2 before finalizing)
 
-活动来源：
+JSON exactly: type = mote-cloud-pairing, version = 1, ticketId = lowercase UUID, claimSecret = 32–128 ASCII base64url characters. No URL/host/extra fields; service origin is trusted configuration only. Claim is short-lived, never logged. Phone must inspect preview and enter matching six-digit code from desktop. The six-digit value alone is not an authentication credential.
 
-| `source`    | 谁在发令                     | 状态   |
-| ----------- | ---------------------------- | ------ |
-| `shortcut`  | 公开命令 API（当前快捷指令） | 已实现 |
-| `dashboard` | 管理员在 Dashboard 点 Lock   | 已实现 |
+## Signing and first real device — operator handoff
 
-Protocol v1 不包含 `ios` 来源。公开命令 API 一律记成 `shortcut`。若以后的原生客户端需要单独来源，那是新的协议决定，不是现在的占位值。
+The current Xcode target has `Mote/Mote.entitlements` with the native Sign in with Apple entitlement and both build configurations reference it. This prepares signing but does not establish that Apple's registered App ID or provisioning profile has this capability.
 
-请求体不能自己声明来源。
+1. In [Apple Developer Identifiers](https://developer.apple.com/account/resources/identifiers/list), register an explicit iOS App ID or confirm an existing one. Canonical Bundle ID selected by the owner: `me.yanze.mote.ios`; owner reported registration complete on 2026-11-28; Apple portal and signed device evidence are not independently verified. Mac canonical ID is `me.yanze.mote` with legacy migration support.
+2. Enable Sign in with Apple and configure it as the primary App ID if this is a standalone new app. Do not create a web Services ID just for this native flow.
+3. In Xcode, select the MoteIOS target, Signing & Capabilities, select the paid Developer team, use the exact registered Bundle ID, and let automatic signing obtain a development profile. Confirm Sign in with Apple is enabled. Do not commit certificates, profiles, private keys or personal account credentials.
+4. Build and run on a trusted iPhone. Default HomeView is still fail-closed: the Apple login UI dependency is not composed with a real Cloud origin. The first signed build is a device/signing check only, not a successful login.
+5. Provide only the registered Bundle ID and capability/signing success status to the project. The Worker must use that exact ID as APPLE_CLIENT_ID. Never publish a staging gate or embed it in the app.
 
-iOS 使用的 token 仍然是 `send_command`，并且绑定一台设备。不要把 Mac 的 `device_connection` 放进手机。
+Apple references: [Register an App ID](https://developer.apple.com/help/account/identifiers/register-an-app-id), [Enable app capabilities](https://developer.apple.com/help/account/identifiers/enable-app-capabilities/).
 
-## 建议的工程形状
+## Private Staging boundary
 
-仓库里还没有 `ios/`。落地时建议：
+The isolated Cloud Worker has not been deployed. Its example and CI configuration explicitly disable both workers.dev and Version URLs (preview_urls), with the service disabled by default. Before any real device login, review admission/revocation/rate controls and choose an operator-controlled private HTTPS access path that injects the gate server-side after authenticating each tester; no gate in client configuration or distribution. This is a design requirement, not an implemented gateway. Verify routes, bindings and real Apple audience before activation. No change to mote-rc.
 
-```text
-ios/
-├── Mote.xcodeproj
-├── Mote/
-└── MoteTests/
-```
+## CI evidence and remaining gates
 
-Mac 已占用 `com.nardo021.mote`。将来的 iOS 包名再单独定，本阶段不实现 iOS 应用。
+CI #70 passed all 10 jobs on the me.yanze identity migration, including iOS tests and simulator builds and macOS CI. The staging configuration and preflight now require the exact owner-confirmed native audience `me.yanze.mote.ios` and match both iOS Xcode configurations. No signed iPhone build, live Apple exchange, production origin, device presence, account removal, Apple authorization-code revocation, Self-host transport or physical lock has been verified.
 
-最低系统版本与具体屏幕以实现为准。视觉语言仍遵守仓库根目录 [design.md](../design.md)：克制、原生、状态清楚。
+## Historical reference
 
-## 本机安装与更新
-
-1. 用付费 Apple ID 登录 Xcode。
-2. 打开 iOS 工程，Team 选付费账号。
-3. iPhone 用数据线连上（或已配好无线调试），点 **Run**。
-4. 第一次会装上 App。之后改代码再 Run，就是更新，不是卸了重装。
-5. 本地数据（token、Device ID）在 Bundle ID 不变时应保留。
-6. 大约一年后证书过期：同一台 Mac 打开工程，连上手机再 Run 一次。
-
-不要：
-
-- 用免费 Personal Team（大约 7 天失效）
-- 为自己一个人上 TestFlight
-- 把 `.ipa` 公开分发给不认识的人
-- 把 token、Team ID、描述文件写进 Git
-
-## 实现时不要做的事
-
-- 不要另起一套命令 JSON。
-- 不要实现 Bonjour / 本地直连（那是更后面的阶段）。
-- 不要在 iOS 里保存 `device_connection`。
-- 不要关闭生产 TLS 校验。
-- 不要把局域网 IP 写进 Release 配置。
-- 不要做 App Store 截图、审核元数据或 IAP。
-
-## 验证（实现之后）
-
-1. 付费 Team 签过的 Debug 构建能装到自己的 iPhone。
-2. 用同一 token 发 `lock`，Mac 在线且已授权时应返回 `completed`。
-3. Mac 离线时看到明确的 `offline`，命令不排队。
-4. 再 Run 一次后，App 更新且 token 还在。
-5. 不要出现 7 天就无法打开的情况。
+Previous personal-only iOS plan remains available in [mote-v2 docs/ios.md](https://github.com/Nardo021/Mote/blob/mote-v2/docs/ios.md). Its self-host scoped send_command token model remains useful for Advanced, but is not the default Cloud account flow.

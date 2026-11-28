@@ -206,6 +206,7 @@ jobs:
       - name: Validate staging fail-closed configuration and migration files
         run: |
           node --check cloud/scripts/check-staging-preflight.mjs
+          node --check cloud/scripts/deploy-disabled-staging.mjs
           node cloud/scripts/check-staging-preflight.mjs
       - name: Bundle staged Cloud Worker without bindings or deployment
         run: npx wrangler deploy --config cloud/wrangler.ci.jsonc --dry-run --outdir dist/cloud
@@ -239,6 +240,29 @@ jobs:
       - name: Verify local Cloud D1 and Durable Object WebSocket lock flow
         timeout-minutes: 8
         run: node cloud/scripts/test-local-realtime.mjs
+
+  ios:
+    name: iOS / native bootstrap
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          # The runner installs iOS 26.5 runtime, not iOS 26.1.
+          sudo xcode-select -s /Applications/Xcode_26.5.app/Contents/Developer
+          xcodebuild -version
+      - name: Test Cloud API contract
+        run: swift test --package-path ios
+      - name: Build native iOS simulator app (Debug and Release)
+        run: |
+          set -euo pipefail
+          xcodebuild -showsdks
+          xcrun simctl list runtimes
+          for configuration in Debug Release; do
+            xcodebuild build -project ios/Mote.xcodeproj -scheme MoteIOS -configuration "$configuration" -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "${RUNNER_TEMP}/MoteIOS-$configuration" CODE_SIGNING_ALLOWED=NO
+          done
 
   consistency:
     name: Repository consistency

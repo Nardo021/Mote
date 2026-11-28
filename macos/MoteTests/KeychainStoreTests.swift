@@ -32,12 +32,12 @@ final class KeychainStoreTests: XCTestCase {
     func testCanonicalServiceMatchesBundleIdentity() {
         XCTAssertEqual(KeychainStore().service, AppIdentity.keychainService)
         XCTAssertEqual(AppIdentity.keychainService, AppIdentity.bundleID)
-        XCTAssertEqual(AppIdentity.bundleID, "com.nardo021.mote")
+        XCTAssertEqual(AppIdentity.bundleID, "me.yanze.mote")
         XCTAssertNotEqual(AppIdentity.keychainService, AppIdentity.legacyBundleID)
     }
 
     func testIsolatedServiceSaveReadRotateDelete() throws {
-        let service = "com.nardo021.mote.test.\(UUID().uuidString)"
+        let service = "me.yanze.mote.test.\(UUID().uuidString)"
         let account = "device_connection"
         let store = KeychainStore(service: service)
         defer { try? store.delete(account: account) }
@@ -51,7 +51,7 @@ final class KeychainStoreTests: XCTestCase {
     }
 
     func testNewItemIsNotWorldReadableWhenACLIsQueryable() throws {
-        let service = "com.nardo021.mote.test.\(UUID().uuidString)"
+        let service = "me.yanze.mote.test.\(UUID().uuidString)"
         let account = "device_connection"
         let store = KeychainStore(service: service)
         defer { try? store.delete(account: account) }
@@ -74,7 +74,7 @@ final class KeychainStoreTests: XCTestCase {
         guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else {
             throw XCTSkip("ACL-specific test skipped: this runner could not disable keychain user interaction, so the legacy ACL fixture could hang.")
         }
-        let service = "com.nardo021.mote.test.\(UUID().uuidString)"
+        let service = "me.yanze.mote.test.\(UUID().uuidString)"
         let account = "device_connection"
         defer {
             SecItemDelete([

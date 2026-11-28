@@ -18,6 +18,20 @@ final class PreferenceMigrationTests: XCTestCase {
         XCTAssertEqual(copied[PreferenceMigration.relayURLOverride] as? String, "https://relay.example.net")
     }
 
+    func testNewestLegacyDomainDoesNotMixOlderPreferences() {
+        let selected = PreferenceMigration.selectLegacy([
+            [PreferenceMigration.deviceID: "previous-id"],
+            [PreferenceMigration.deviceID: "older-id", PreferenceMigration.relayURLOverride: "https://relay.example.net"]
+        ])
+        XCTAssertEqual(selected[PreferenceMigration.deviceID] as? String, "previous-id")
+        XCTAssertNil(selected[PreferenceMigration.relayURLOverride])
+    }
+
+    func testMissingPreviousDomainFallsBackToPlaceholder() {
+        let selected = PreferenceMigration.selectLegacy([[:], [PreferenceMigration.deviceID: "older-id"]])
+        XCTAssertEqual(selected[PreferenceMigration.deviceID] as? String, "older-id")
+    }
+
     func testLegacyPreferencesPreserveDeviceID() {
         let suite = "mote.tests.prefs.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

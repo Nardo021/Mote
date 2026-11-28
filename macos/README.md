@@ -20,10 +20,10 @@ Mote 的原生 macOS 应用和后台 Agent。
 稳定应用身份（Bundle ID、钥匙串 service、OSLog subsystem 相同）：
 
 ```text
-com.nardo021.mote
+me.yanze.mote
 ```
 
-仓库所有者是 GitHub `Nardo021`，树里没有另一套产品域名，所以不再使用占位符 `com.example.mote`。测试包是 `com.nardo021.mote.tests`。旧的 `com.example.mote` 只在一次性迁移里读取。
+正式身份使用开发者域名 `yanze.me` 的反向命名空间。测试包是 `me.yanze.mote.tests`。历史身份 `com.nardo021.mote` 和占位符 `com.example.mote` 只用于迁移，按由新到旧的顺序读取。
 
 Mac 没有编译进去的生产 Relay 主机名。设置里的 Relay URL 或 `MOTE_RELAY_URL` 必须是明确的 `http`/`https` 基址，否则保持 **Not Configured**，不会去连示例域名。文档里的 `relay.example.com` 只是说明 URL 形状。
 
@@ -103,9 +103,9 @@ Connection Error
 
 角色：`device_connection`（不是快捷指令的 `send_command` token）。
 
-- 只存放在钥匙串，service 为 `com.nardo021.mote`，account 为 `device_connection`
-- 若只有旧 service `com.example.mote` 里的项：先写入新 service，读回确认一致，再删旧项。写入或校验失败时保留旧项。明文不进日志
-- `device_id` 仍是本机生成的 UUID。Bundle ID 变化时，会把旧偏好域 `com.example.mote` 里缺失的 `device_id`、设备名、连接意愿和 Relay URL 抄过来，不覆盖已经存在的值，也不删除旧偏好文件
+- 只存放在钥匙串，service 为 `me.yanze.mote`，account 为 `device_connection`
+- 若只有历史 service `com.nardo021.mote` 或 `com.example.mote` 里的项：先写入新 service，读回确认一致，再删旧项。写入或校验失败时保留旧项。明文不进日志
+- `device_id` 仍是本机生成的 UUID。Bundle ID 变化时，会从最新存在的历史偏好域（`com.nardo021.mote`，其次 `com.example.mote`）一次性迁移缺失的 `device_id`、设备名、连接意愿和 Relay URL 抄过来，不覆盖已经存在的值，也不删除旧偏好文件
 - 凭据本身永不写入 UserDefaults、日志或源码
 - 生产主路径是 **Pair**；已登记后凭据被轮换时，在 Connection 区折叠的 **Paste credential** 粘贴 Dashboard 给出的新值
 - 快捷指令 token 不会被 Mote 保存。**Shortcuts** 区只预填 Device ID，token 输入框是助手，不持久化

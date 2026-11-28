@@ -2,7 +2,7 @@
 
 Mote 的架构已经固定：一个 Cloudflare Worker、一个 `MoteRelay` Durable Object、Durable Object SQLite、Protocol v1、设备范围的 Shortcut token，以及主动连出的 Mac。改协议或再加一套运行时之前，先打开 Issue 讨论。
 
-Bundle ID 保持 `com.nardo021.mote`。`com.example.mote` 只用于一次性迁移。
+Bundle ID 保持 `me.yanze.mote`。旧身份 `com.nardo021.mote` 和 `com.example.mote` 只用于迁移。
 
 ## 环境
 
@@ -65,7 +65,7 @@ Scheme `Mote` 的默认计划是 `Mote-Safe`。它跳过 `LockActionLiveTests`�
 
 `LockActionTests` 只注入闭包，可以留在安全计划里。`LockActionLiveTests` 在显式打开环境变量时解析私有锁屏符号，但不调用它。CI 不会设置 `MOTE_RUN_SIDE_EFFECT_TESTS=1`。
 
-真实锁屏是本机 DEBUG 的 **Test Lock**，不是 XCTest。钥匙串测试使用 `com.nardo021.mote.test.<uuid>`，不碰生产 service。
+真实锁屏是本机 DEBUG 的 **Test Lock**，不是 XCTest。钥匙串测试使用 `me.yanze.mote.test.<uuid>`，不碰生产 service。
 
 ## 协议
 

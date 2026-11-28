@@ -1,0 +1,77 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ classes = {};
+ objectVersion = 56;
+ objects = {
+ 000000000000000000000015 = {isa = PBXBuildFile; fileRef = 000000000000000000000016; };
+ 000000000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Core/CloudAppleLogin.swift; sourceTree = "<group>"; };
+ 000000000000000000000013 = {isa = PBXBuildFile; fileRef = 000000000000000000000014; };
+ 000000000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Core/CloudSessionLifecycle.swift; sourceTree = "<group>"; };
+ 000000000000000000000008 = {isa = PBXBuildFile; fileRef = 000000000000000000000006; };
+ 000000000000000000000009 = {isa = PBXBuildFile; fileRef = 000000000000000000000007; };
+ 000000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Core/CloudContract.swift; sourceTree = "<group>"; };
+ 000000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mote/MoteApp.swift; sourceTree = "<group>"; };
+ 000000000000000000000003 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Mote.app; sourceTree = BUILT_PRODUCTS_DIR; };
+ 00000000000000000000000B = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+ 00000000000000000000000C = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+ 00000000000000000000000A = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000008, 000000000000000000000009, 000000000000000000000013, 000000000000000000000015); runOnlyForDeploymentPostprocessing = 0; };
+ 000000000000000000000004 = {isa = PBXGroup; children = (000000000000000000000006, 000000000000000000000007, 000000000000000000000014, 000000000000000000000016, 000000000000000000000005); sourceTree = "<group>"; };
+ 000000000000000000000005 = {isa = PBXGroup; children = (000000000000000000000003); name = Products; sourceTree = "<group>"; };
+ 000000000000000000000002 = {
+   isa = PBXNativeTarget;
+   buildConfigurationList = 000000000000000000000010;
+   buildPhases = (00000000000000000000000A, 00000000000000000000000B, 00000000000000000000000C);
+   buildRules = (); dependencies = ();
+   name = MoteIOS; productName = Mote; productReference = 000000000000000000000003;
+   productType = "com.apple.product-type.application";
+ };
+ 000000000000000000000001 = {
+   isa = PBXProject;
+   attributes = { LastSwiftUpdateCheck = 2610; LastUpgradeCheck = 2610; };
+   buildConfigurationList = 00000000000000000000000D;
+   compatibilityVersion = "Xcode 14.0";
+   developmentRegion = en; hasScannedForEncodings = 0;
+   knownRegions = (en, Base);
+   mainGroup = 000000000000000000000004; productRefGroup = 000000000000000000000005;
+   projectDirPath = ""; projectRoot = "";
+   targets = (000000000000000000000002);
+ };
+ 00000000000000000000000E = {isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; ENABLE_TESTABILITY = YES; }; };
+ 00000000000000000000000F = {isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-O"; }; };
+ 000000000000000000000011 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {
+    CODE_SIGN_STYLE = Automatic;
+    CODE_SIGN_ENTITLEMENTS = Mote/Mote.entitlements;
+    GENERATE_INFOPLIST_FILE = YES;
+    INFOPLIST_KEY_CFBundleDisplayName = Mote;
+    INFOPLIST_KEY_NSCameraUsageDescription = "Scan a Mote computer pairing code.";
+    INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+    INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+    PRODUCT_BUNDLE_IDENTIFIER = me.yanze.mote.ios;
+    PRODUCT_NAME = Mote;
+    MARKETING_VERSION = 2.0.0;
+    CURRENT_PROJECT_VERSION = 1;
+    TARGETED_DEVICE_FAMILY = 1;
+    SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+ }; };
+ 000000000000000000000012 = {isa = XCBuildConfiguration; name = Release; buildSettings = {
+    CODE_SIGN_STYLE = Automatic;
+    CODE_SIGN_ENTITLEMENTS = Mote/Mote.entitlements;
+    GENERATE_INFOPLIST_FILE = YES;
+    INFOPLIST_KEY_CFBundleDisplayName = Mote;
+    INFOPLIST_KEY_NSCameraUsageDescription = "Scan a Mote computer pairing code.";
+    INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+    INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+    PRODUCT_BUNDLE_IDENTIFIER = me.yanze.mote.ios;
+    PRODUCT_NAME = Mote;
+    MARKETING_VERSION = 2.0.0;
+    CURRENT_PROJECT_VERSION = 1;
+    TARGETED_DEVICE_FAMILY = 1;
+    SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+ }; };
+ 00000000000000000000000D = {isa = XCConfigurationList; buildConfigurations = (00000000000000000000000E, 00000000000000000000000F); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+ 000000000000000000000010 = {isa = XCConfigurationList; buildConfigurations = (000000000000000000000011, 000000000000000000000012); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+ };
+ rootObject = 000000000000000000000001;
+}
