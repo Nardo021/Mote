@@ -5,9 +5,9 @@ import { NativeBetaRateLimiter, boundedNativeBetaBody } from "./nativeBetaRateLi
  * Future gateway must use one server-pinned idFromName for ALL requests,
  * and must never expose this internal endpoint or caller-controlled keys.
  */
-export class NativeBetaQuota extends DurableObject {
+export class NativeBetaQuota extends DurableObject<Record<string, unknown>> {
   private readonly limiter: NativeBetaRateLimiter;
-  constructor(ctx: DurableObjectState, env: unknown) {
+  constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
     super(ctx, env);
     this.limiter = new NativeBetaRateLimiter({
       exec: (sql,...args) => ctx.storage.sql.exec(sql,...args).toArray(),
