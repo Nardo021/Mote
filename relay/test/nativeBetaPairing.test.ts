@@ -181,3 +181,61 @@ test("native device admission denies membership expiry and revoked device",async
     assert.equal(await authorizeNativeCloudDeviceAdmission(db,reg.deviceId,"d".repeat(43),now),null);
   }finally{raw.close()}
 });
+
+test("final native dispatch SQL rejects revocation or D1 failure before frame emission",async()=>{
+  for(const fault of ["membership","session","storage"] as const){
+    const {raw,db,a,pair,beta,identity}=await setup();
+    let injected=false;
+    try{
+      await approved(pair,a.accessToken);
+      // Bind a hook to the final exact socket-digest query only. The initial
+      // session and device checks succeed; then commit revocation before SQL.
+      const wrapped:CloudD1Database={prepare(sql){
+        const prepared=db.prepare(sql);
+        if(!sql.includes("AND (? IS NULL OR d.credential_hash=?)"))return prepared;
+        return {
+          bind(...args:V[]){
+            const bound=prepared.bind(...args);
+            return {
+              bind:(...more:V[])=>bound.bind(...more),
+              all:<T>()=>bound.all<T>(),run:()=>bound.run(),
+              async first<T>(){
+                if(args.at(-1)===reg.deviceCredentialHash){
+                  injected=true;
+                  if(fault==="storage")throw new Error("synthetic D1 query fault");
+                  if(fault==="membership")assert.equal(await beta.revokeMember("a",now),true);
+                  else assert.equal(await identity.revokeAccessSession(a.accessToken,now),true);
+                }
+                return bound.first<T>();
+              },
+            };
+          },
+          first:<T>()=>prepared.first<T>(),all:<T>()=>prepared.all<T>(),run:()=>prepared.run(),
+        };
+      }};
+      const hub=new CloudTenantRealtime(wrapped,a.accountId,()=>now,true);
+      const ws=await connect(hub);
+      assert.equal(JSON.parse(ws.sent[0]??"{}").status,"ok");
+      if(fault==="storage")await assert.rejects(hub.command(a.accessToken,reg.deviceId,"lock"),/synthetic D1 query fault/);
+      else assert.equal((await hub.command(a.accessToken,reg.deviceId,"lock")).httpStatus,404);
+      assert.ok(injected);
+      assert.equal(ws.sent.filter(x=>JSON.parse(x).type==="command").length,0);
+    }finally{raw.close()}
+  }
+});
+test("restored native attachment retains frame quota, not a fresh per-instance counter",async()=>{
+  const {raw,db,a,pair}=await setup();
+  try{
+    await approved(pair,a.accessToken);
+    const hub=new CloudTenantRealtime(db,a.accountId,()=>now,true);
+    const ws=await connect(hub);
+    const heartbeat=JSON.stringify({type:"heartbeat",version:1,device_id:reg.deviceId,sent_at:now});
+    for(let i=0;i<59;i++)await hub.onMessage(ws,heartbeat);
+    assert.equal(ws.attachment?.nativeFrameCount,60);
+    const restored=new CloudTenantRealtime(db,a.accountId,()=>now,true);
+    restored.restore(ws);
+    const count=ws.sent.length;
+    await restored.onMessage(ws,heartbeat);
+    assert.equal(ws.closed.at(-1),4408);assert.equal(ws.sent.length,count);
+  }finally{raw.close()}
+});

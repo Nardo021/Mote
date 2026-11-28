@@ -161,8 +161,8 @@ async function stopWorker(){
   try{process.kill(-current.pid,"SIGKILL");}catch(error){if(error?.code!=="ESRCH")throw error;}
   await exited;
 }
-async function waitClosed(device){
-  for(let i=0;i<50&&!device.closed;i++)await new Promise(r=>setTimeout(r,100));
+async function waitClosed(device,attempts=50){
+  for(let i=0;i<attempts&&!device.closed;i++)await new Promise(r=>setTimeout(r,100));
   assert.ok(device.closed,"native socket must close");
 }
 async function login(subject,invitation,expected=200){
@@ -233,6 +233,33 @@ async function main(){
   await assert.rejects(connect(id,deviceSecret),/WebSocket HTTP 404/);
   console.log("NATIVE_BETA_LOCAL_SOCKET_PASS: bounded frames, concurrent lock rejection, revoked socket closed");
   console.log("NATIVE_BETA_LOCAL_FLOW_PASS: synthetic Apple signature, real D1 admission/pairing, owner isolation, service binding 101, lock result, revoke admission");
+  // A second real local member owns a separate device. Hold 16 pre-auth
+  // sockets, reject the 17th, then close and use a fresh authenticated socket.
+  const idB=randomUUID(),secretB=randomBytes(32).toString("base64url"),pollB=randomBytes(32).toString("base64url");
+  const startB=await call("/cloud/v1/pairings/start",{method:"POST",token:b.accessToken});assert.equal(startB.status,201);
+  const ticketB=await call("/cloud/v1/pairings",{method:"POST",body:{deviceId:idB,deviceName:"Synthetic PC B",platform:"windows",deviceCredentialHash:hash(secretB),pollSecretHash:hash(pollB),pairingStart:startB.body.pairingStart}});
+  assert.equal(ticketB.status,201);
+  assert.equal((await call("/cloud/v1/pairings/"+ticketB.body.ticketId+"/approve",{method:"POST",token:b.accessToken,body:{claimSecret:ticketB.body.claimSecret,confirmedCode:ticketB.body.verificationCode}})).status,200);
+  const held=await Promise.all(Array.from({length:16},()=>connect(idB,secretB)));
+  try{await assert.rejects(connect(idB,secretB),/WebSocket HTTP 429/);}
+  finally{for(const s of held)s.close();}
+  await Promise.all(held.map(s=>waitClosed(s)));
+  // Real oversized frame is rejected before queueing or D1 query.
+  let wsB=await connect(idB,secretB);
+  wsB.send({type:"auth",version:1,device_id:idB,credential:secretB,platform:"windows",actions:["lock"]});
+  assert.equal((await wsB.waitFor(x=>x.type==="auth_result")).status,"ok");
+  wsB.send({type:"heartbeat",version:1,device_id:idB,sent_at:Date.now(),padding:"x".repeat(9000)});
+  await waitClosed(wsB);
+  wsB=await connect(idB,secretB);
+  wsB.send({type:"auth",version:1,device_id:idB,credential:secretB,platform:"windows",actions:["lock"]});
+  assert.equal((await wsB.waitFor(x=>x.type==="auth_result")).status,"ok");
+  assert.equal((await call("/__native_ci_revoke_b",{method:"POST"})).status,200);
+  assert.equal((await call("/cloud/v1/me",{token:b.accessToken})).status,401);
+  assert.equal((await call("/cloud/v1/devices/"+idB+"/commands",{method:"POST",token:b.accessToken,body:{action:"lock"}})).status,401);
+  await assert.rejects(connect(idB,secretB),/WebSocket HTTP 404/);
+  // Send no frame: the real tenant alarm must close idle revoked membership.
+  await waitClosed(wsB,250);
+  console.log("NATIVE_BETA_LOCAL_MEMBERSHIP_PASS: tenant connection cap, oversized frame, real D1 revocation and idle alarm closure");
   // Use a fresh UTC minute so the functional flow cannot charge these buckets.
   // Bounded parallel batches retain real concurrency without saturating the
   // local HTTP connection pool. Failure includes counts, not credentials.
@@ -249,6 +276,10 @@ async function main(){
     assert.ok(out.every(x=>x.status===200||(x.status===429&&Number(x.retry)>0)),"unexpected quota response "+JSON.stringify(counts));
     return out;
   };
+  // Fail an actual SQLite write within the quota transaction before the
+  // first valid request. Exact 60/120 counts below prove no partial charge.
+  const failed=await call("/cloud/v1/health",{peer:"a",fault:"quota-sql"});
+  assert.equal(failed.status,503,"real SQLite fault must fail closed");
   const aOut=await batch("a",70);
   assert.equal(aOut.filter(x=>x.status===200).length,60);
   assert.equal(aOut.filter(x=>x.status===429).length,10);
