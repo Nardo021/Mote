@@ -71,9 +71,15 @@ const bundleIDs = [...pbx.matchAll(/PRODUCT_BUNDLE_IDENTIFIER = ([^;]+);/g)].map
   match[1].trim(),
 );
 const bundleSet = new Set(bundleIDs);
-const expectedBundles = new Set(["com.nardo021.mote", "com.nardo021.mote.tests"]);
+const expectedBundles = new Set(["me.yanze.mote", "me.yanze.mote.tests"]);
 if (bundleSet.size !== expectedBundles.size || [...bundleSet].some((id) => !expectedBundles.has(id))) {
   fail(`PRODUCT_BUNDLE_IDENTIFIER set is ${[...bundleSet].join(", ")}`);
+}
+
+const iosPbx = read("ios/Mote.xcodeproj/project.pbxproj");
+const iosIDs = [...iosPbx.matchAll(/PRODUCT_BUNDLE_IDENTIFIER = ([^;]+);/g)].map(match => match[1].trim());
+if (iosIDs.length !== 2 || iosIDs.some(id => id !== "me.yanze.mote.ios")) {
+  fail("iOS build configurations must use me.yanze.mote.ios.");
 }
 
 const marketing = [...pbx.matchAll(/MARKETING_VERSION = ([^;]+);/g)].map((match) => match[1].trim());
@@ -114,10 +120,12 @@ if (!info.includes("$(PRODUCT_BUNDLE_IDENTIFIER)") || !info.includes("$(MARKETIN
 
 const identity = read("macos/Mote/Utilities/AppIdentity.swift");
 for (const line of [
-  'static let bundleID = "com.nardo021.mote"',
+  'static let bundleID = "me.yanze.mote"',
+  'static let previousBundleID = "com.nardo021.mote"',
   'static let legacyBundleID = "com.example.mote"',
+  "static let legacyBundleIDs = [previousBundleID, legacyBundleID]",
   "static let keychainService = bundleID",
-  "static let legacyKeychainService = legacyBundleID",
+  "static let legacyKeychainServices = legacyBundleIDs",
   "static let logSubsystem = bundleID",
 ]) {
   if (!identity.includes(line)) {
@@ -240,8 +248,8 @@ for (const rel of [
   "SECURITY.md",
   "CONTRIBUTING.md",
 ]) {
-  if (!read(rel).includes("com.nardo021.mote")) {
-    fail(`${rel} must name the canonical bundle ID com.nardo021.mote.`);
+  if (!read(rel).includes("me.yanze.mote")) {
+    fail(`${rel} must name the canonical bundle ID me.yanze.mote.`);
   }
 }
 

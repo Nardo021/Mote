@@ -6,6 +6,7 @@ final class SettingsStore: @unchecked Sendable {
         static let deviceName = "device_name"
         static let wantsConnection = "wants_connection"
         static let relayURLOverride = "relay_url_override"
+        static let identityMigration = "me_yanze_identity_migration_v1"
     }
 
     private let defaults: UserDefaults
@@ -14,9 +15,14 @@ final class SettingsStore: @unchecked Sendable {
         self.defaults = defaults
         if let legacyValues {
             applyLegacy(legacyValues)
-        } else if !RuntimeContext.isRunningTests, defaults === UserDefaults.standard {
-            let legacy = UserDefaults.standard.persistentDomain(forName: AppIdentity.legacyBundleID) ?? [:]
-            applyLegacy(legacy)
+        } else if !RuntimeContext.isRunningTests, defaults === UserDefaults.standard,
+                  !defaults.bool(forKey: Keys.identityMigration) {
+            let domains = AppIdentity.legacyBundleIDs.map {
+                defaults.persistentDomain(forName: $0) ?? [:]
+            }
+            applyLegacy(PreferenceMigration.selectLegacy(domains))
+            // Never copy a previously cleared setting back on subsequent launches.
+            defaults.set(true, forKey: Keys.identityMigration)
         }
     }
 

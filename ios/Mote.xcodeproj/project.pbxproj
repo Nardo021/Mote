@@ -47,7 +47,7 @@
     INFOPLIST_KEY_NSCameraUsageDescription = "Scan a Mote computer pairing code.";
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
     INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-    PRODUCT_BUNDLE_IDENTIFIER = com.nardo021.mote.ios.dev;
+    PRODUCT_BUNDLE_IDENTIFIER = me.yanze.mote.ios;
     PRODUCT_NAME = Mote;
     MARKETING_VERSION = 2.0.0;
     CURRENT_PROJECT_VERSION = 1;
@@ -63,7 +63,7 @@
     INFOPLIST_KEY_NSCameraUsageDescription = "Scan a Mote computer pairing code.";
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
     INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-    PRODUCT_BUNDLE_IDENTIFIER = com.nardo021.mote.ios.dev;
+    PRODUCT_BUNDLE_IDENTIFIER = me.yanze.mote.ios;
     PRODUCT_NAME = Mote;
     MARKETING_VERSION = 2.0.0;
     CURRENT_PROJECT_VERSION = 1;
