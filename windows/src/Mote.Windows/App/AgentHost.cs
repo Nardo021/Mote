@@ -1,4 +1,5 @@
 using Mote.Windows.Actions;
+using Mote.Windows.Cloud;
 using Mote.Windows.Agent;
 using Mote.Windows.Networking;
 using Mote.Windows.Platform;
@@ -39,6 +40,17 @@ public sealed class AgentHost
             network: network,
             power: power);
     }
+
+    // Explicit Cloud composition entry point for the future mode selector.
+    // The caller must stop the legacy agent before starting this session.
+    // No production origin or default Cloud mode is selected in this change.
+    internal static CloudAgentSession? CreateCloudSession(
+        CloudOrigin origin,
+        CloudIdentityStore identityStore,
+        IWorkstationLock workstationLock,
+        string deviceName,
+        bool wantsConnection)
+        => CloudAgentSession.FromApproved(origin, identityStore, workstationLock, deviceName, wantsConnection);
 
     public AgentCoordinator Agent { get; }
 

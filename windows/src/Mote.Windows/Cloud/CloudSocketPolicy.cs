@@ -6,7 +6,7 @@ using Mote.Windows.Protocol;
 namespace Mote.Windows.Cloud;
 
 // Immutable per-connection identity; only the trusted Cloud origin can receive it.
-// This is a transport building block, not yet composed into the running Agent.
+// Composed through the explicit CloudAgentSession entry point.
 internal sealed class CloudSocketPolicy
 {
     private readonly CloudDeviceIdentity _identity;
