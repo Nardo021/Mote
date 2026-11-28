@@ -58,7 +58,7 @@ async function jsonBody(request: Request): Promise<Record<string, unknown> | nul
   if (declared > 16_384) return null;
   if (!request.body) return null;
   const reader = request.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
   let size = 0;
   let text = "";
   try {
