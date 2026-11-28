@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  workflow_dispatch:
   push:
     branches: [main, mote-v2]
 
@@ -37,6 +39,8 @@ jobs:
         run: npm run typecheck --prefix relay
 
   dashboard:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: Dashboard
     runs-on: ubuntu-latest
     steps:
@@ -56,6 +60,8 @@ jobs:
         run: npm run build --prefix dashboard
 
   worker:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: Cloudflare Worker
     runs-on: ubuntu-latest
     env:
@@ -86,6 +92,8 @@ jobs:
         run: npm run worker:dry-run
 
   macos:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: macOS
     runs-on: macos-26
     timeout-minutes: 45
@@ -131,6 +139,8 @@ jobs:
             CODE_SIGNING_ALLOWED=YES
 
   windows:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: Windows
     runs-on: windows-latest
     steps:
@@ -150,13 +160,16 @@ jobs:
 
   windows-release:
     name: Windows Release Artifact
-    needs: windows
+    needs: [windows, consistency]
+    if: needs.consistency.outputs.scope == 'full'
     uses: ./.github/workflows/build-windows-release.yml
     with:
       mode: test
       run_tests: false
 
   windows-e2e:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: Windows E2E
     runs-on: windows-latest
     timeout-minutes: 15
@@ -260,6 +273,8 @@ jobs:
         run: node cloud/scripts/test-native-beta-local.mjs
 
   ios:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: iOS / native bootstrap
     runs-on: macos-26
     timeout-minutes: 25
@@ -285,10 +300,19 @@ jobs:
   consistency:
     name: Repository consistency
     runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Check identities, plans, and workflow boundaries
         run: node scripts/check-repository.mjs
+      - name: Test CI scope fail-closed rules
+        run: node --test scripts/ci-scope.test.mjs
+      - name: Determine CI scope
+        id: scope
+        run: node scripts/ci-scope.mjs
