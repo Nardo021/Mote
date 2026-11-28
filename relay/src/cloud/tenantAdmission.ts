@@ -137,3 +137,33 @@ export async function authorizeNativeCloudCommandAdmission(
   return authorizeCloudLock({session,device:row?{id:row.id,ownerAccountId:row.owner_account_id,status:row.status}:null,
     requestedDeviceId:deviceId,requestedAction:action,nowMs:now});
 }
+
+const NATIVE_CALLER_JOIN = `JOIN cloud_sessions s ON s.account_id=a.id AND s.beta_invitation_hash=b.invitation_hash`;
+const NATIVE_CALLER_ACTIVE = `s.access_token_hash=? AND s.revoked_at_ms IS NULL
+  AND s.access_expires_at_ms>? AND s.expires_at_ms>?`;
+
+/** Native device listing never includes legacy device rows or credential hashes. */
+export async function listNativeDevices(db:CloudD1Database,accessToken:string,now:number):Promise<ReadonlyArray<{
+  id:string;name:string;platform:"windows"|"macos";status:"active";
+}>>{
+  if(!RAW_PROOF.test(accessToken)||!validNow(now))return [];
+  const result=await db.prepare(`SELECT DISTINCT d.id,d.name,d.platform,d.status
+    ${NATIVE_DEVICE_JOIN} ${NATIVE_CALLER_JOIN}
+    WHERE ${NATIVE_CALLER_ACTIVE} AND ${NATIVE_ACTIVE}
+    ORDER BY d.created_at_ms DESC`).bind(digest(accessToken),now,now,now,now)
+    .all<{id:string;name:string;platform:"windows"|"macos";status:"active"}>();
+  return result.results;
+}
+
+/** Idempotent tombstone with ownership, native ticket and active session and
+ * membership checked within the same write. Never revokes legacy devices. */
+export async function revokeNativeDevice(db:CloudD1Database,accessToken:string,deviceId:string,now:number):Promise<boolean>{
+  if(!RAW_PROOF.test(accessToken)||!isUuid(deviceId)||!validNow(now))return false;
+  const row=await db.prepare(`UPDATE cloud_devices SET status='revoked',
+      updated_at_ms=CASE WHEN status='active' THEN MAX(updated_at_ms,?) ELSE updated_at_ms END
+    WHERE id=? AND EXISTS(SELECT 1 ${NATIVE_DEVICE_JOIN} ${NATIVE_CALLER_JOIN}
+      WHERE d.id=cloud_devices.id AND ${NATIVE_CALLER_ACTIVE}
+        AND a.status='active' AND b.consumed_at_ms<=? AND b.revoked_at_ms IS NULL AND b.membership_expires_at_ms>?)
+    RETURNING id`).bind(now,deviceId,digest(accessToken),now,now,now,now).first<{id:string}>();
+  return row?.id===deviceId;
+}

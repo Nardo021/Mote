@@ -72,16 +72,17 @@ function appleToken(nonce: string, subject: string): string {
   return `${message}.${sign("RSA-SHA256", Buffer.from(message), privateKey).toString("base64url")}`;
 }
 
-function harness(countTriggerWrites = false, nativeBeta = false) {
-  const { raw, binding } = newDb(countTriggerWrites, nativeBeta);
+function harness(countTriggerWrites = false, nativeBeta = false, nativeFull = false, extraEnv: Partial<CloudStagingEnv> = {}) {
+  const { raw, binding } = newDb(countTriggerWrites, nativeBeta || nativeFull);
   const env: CloudStagingEnv = {
     CLOUD_DB: binding,
     MOTE_CLOUD_STAGING_ENABLED: "true",
     MOTE_CLOUD_STAGING_GATE: gate,
     APPLE_CLIENT_ID: audience,
+    ...extraEnv,
   };
   const handler = createCloudStagingHandler({ now: () => nowMs, jwks: async () => jwks,
-    ...(nativeBeta ? { nativeBetaIdentityOnly: true as const } : {}) });
+    ...(nativeFull ? { nativeBetaFull: true as const } : nativeBeta ? { nativeBetaIdentityOnly: true as const } : {}) });
   async function request(
     path: string, method = "GET", body?: unknown, token?: string, customGate?: string,
   ): Promise<{ status: number; body: any }> {
@@ -570,4 +571,95 @@ test("native beta guarded issuance refuses a disabled account and remains fail c
     await assert.rejects(native.signInVerifiedSubject("native-a", "a".repeat(43), nowMs));
     await assert.rejects(native.authenticateAccess("a".repeat(43), nowMs));
   } finally { missing.raw.close(); }
+});
+
+test("native HTTP flow enforces invitation, start, intended owner, polling and device revocation",async()=>{
+  const {raw,binding,request}=harness(false,false,true);
+  const beta=new PrivateBetaAdmissionRepository(binding);
+  try{
+    async function login(subject:string){
+      const invite=await beta.issueInvitation(nowMs,nowMs+60_000,nowMs+600_000);
+      const c=await request("/cloud/v1/auth/challenge","POST");
+      const r=await request("/cloud/v1/auth/apple","POST",{challengeId:c.body.challengeId,
+        identityToken:appleToken(c.body.nonce,subject),invitation:invite.invitation});
+      assert.equal(r.status,200);return r.body;
+    }
+    const a=await login("native-http-a"),b=await login("native-http-b");
+    const pc=desktopRegistration();
+    const startPath="/cloud/v1/pairings/start";
+    const legacy=await new CloudIdentityRepository(binding).issueSession(a.accountId,nowMs);
+    assert.equal((await request(startPath,"POST",undefined,legacy.accessToken)).status,401);
+    assert.equal((await request(startPath,"POST")).status,401);
+    assert.equal((await request("/cloud/v1/pairings","POST",pc.registration)).status,400);
+    const start=await request(startPath,"POST",undefined,a.accessToken);assert.equal(start.status,201);
+    const t=await request("/cloud/v1/pairings","POST",{...pc.registration,pairingStart:start.body.pairingStart});assert.equal(t.status,201);
+    assert.equal((await request("/cloud/v1/pairings","POST",{...pc.registration,pairingStart:start.body.pairingStart})).status,409);
+    const p="/cloud/v1/pairings/"+t.body.ticketId;
+    const claim={claimSecret:t.body.claimSecret,confirmedCode:t.body.verificationCode};
+    assert.equal((await request(p+"/preview","POST",claim,b.accessToken)).status,404);
+    assert.equal((await request(p+"/approve","POST",claim,b.accessToken)).status,404);
+    assert.equal((await request(p+"/approve","POST",claim,legacy.accessToken)).status,401);
+    assert.equal((await request(p+"/preview","POST",claim,a.accessToken)).status,200);
+    assert.equal((await request(p+"/approve","POST",{...claim,confirmedCode:"wrong"},a.accessToken)).status,400);
+    assert.equal((await request(p+"/approve","POST",claim,a.accessToken)).status,200);
+    assert.equal((await request(p+"/status","POST",{pollSecret:pc.pollSecret})).body.status,"approved");
+    assert.equal((await request(p+"/status","POST",{pollSecret:"x".repeat(43)})).status,404);
+    const oldId="55555555-5555-4555-8555-555555555555";
+    raw.prepare("INSERT INTO cloud_devices(id,owner_account_id,name,platform,credential_hash,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?)")
+      .run(oldId,a.accountId,"Old","windows",sha256("x".repeat(43)),nowMs,nowMs);
+    const list=await request("/cloud/v1/devices","GET",undefined,a.accessToken);
+    assert.equal(list.status,200);assert.deepEqual(list.body.devices.map((d:{id:string})=>d.id),[pc.registration.deviceId]);
+    assert.equal((await request("/cloud/v1/devices","GET",undefined,b.accessToken)).body.devices.length,0);
+    assert.equal((await request("/cloud/v1/devices/"+oldId+"/revoke","POST",undefined,a.accessToken)).status,404);
+    const revoke="/cloud/v1/devices/"+pc.registration.deviceId+"/revoke";
+    assert.equal((await request(revoke,"POST",undefined,b.accessToken)).status,404);
+    assert.equal((await request(revoke,"POST",undefined,legacy.accessToken)).status,401);
+    assert.equal((await request(revoke,"POST",undefined,a.accessToken)).status,204);
+    assert.equal((await request(revoke,"POST",undefined,a.accessToken)).status,204);
+    assert.equal((await request("/cloud/v1/devices","GET",undefined,a.accessToken)).body.devices.length,0);
+    assert.equal((await request("/cloud/v1/me?token=invalid","GET",undefined,a.accessToken)).status,404);
+    assert.equal((await request("/cloud/v1/admin/invitations","POST",{},a.accessToken)).status,404);
+  }finally{raw.close()}
+});
+
+test("native HTTP forwards only admitted device and owner lock to server-derived tenant",async()=>{
+  const seen:Array<{key:string;request:Request}>=[];
+  const ns={idFromName:(name:string)=>name,get:(key:unknown)=>({async fetch(request:Request){
+    seen.push({key:String(key),request});return new Response(JSON.stringify({status:"offline"}),{status:409});
+  }})};
+  const internal="server-only-candidate-internal-secret-123456";
+  const {raw,binding,request,handler,env}=harness(false,false,true,{CLOUD_TENANTS:ns,MOTE_CLOUD_INTERNAL_SECRET:internal});
+  try{
+    const beta=new PrivateBetaAdmissionRepository(binding),identity=new NativeBetaIdentityRepository(binding);
+    const admit=async(subject:string)=>{
+      const invite=await beta.issueInvitation(nowMs,nowMs+60_000,nowMs+600_000);
+      const login=await identity.signInVerifiedSubject(subject,invite.invitation,nowMs);assert.ok(login);return login;
+    };
+    const a=await admit("native-route-a"),b=await admit("native-route-b"),pc=desktopRegistration();
+    const start=await request("/cloud/v1/pairings/start","POST",undefined,a.accessToken);
+    const t=await request("/cloud/v1/pairings","POST",{...pc.registration,pairingStart:start.body.pairingStart});
+    assert.equal((await request("/cloud/v1/pairings/"+t.body.ticketId+"/approve","POST",{claimSecret:t.body.claimSecret,confirmedCode:t.body.verificationCode},a.accessToken)).status,200);
+    const cmd="/cloud/v1/devices/"+pc.registration.deviceId+"/commands";
+    const ws="/cloud/v1/ws/device/"+pc.registration.deviceId;
+    const upgrade=(token:string)=>handler(new Request("https://staging.mote.test"+ws,{headers:{
+      Upgrade:"websocket",Authorization:"Bearer "+token,"X-Mote-Staging-Gate":gate,
+      "X-Mote-Cloud-Owner":b.accountId,"X-Mote-Cloud-Internal":"forged"
+    }}),env);
+    assert.equal((await upgrade("x".repeat(43))).status,404);
+    assert.equal((await request(cmd,"POST",{action:"lock"},b.accessToken)).status,404);
+    assert.equal((await request(cmd,"POST",{action:"unlock"},a.accessToken)).status,422);
+    assert.equal(seen.length,0);
+    assert.equal((await upgrade(pc.deviceSecret)).status,409);
+    assert.equal(seen[0]?.key,"mote-cloud-account:"+a.accountId);
+    assert.equal(seen[0]?.request.headers.get("X-Mote-Cloud-Owner"),a.accountId);
+    assert.equal(seen[0]?.request.headers.get("X-Mote-Cloud-Internal"),internal);
+    assert.equal(seen[0]?.request.headers.has("X-Mote-Staging-Gate"),false);
+    assert.equal((await request(cmd,"POST",{action:"lock",tenantAccountId:b.accountId},a.accessToken)).status,409);
+    assert.equal(seen[1]?.key,"mote-cloud-account:"+a.accountId);
+    assert.deepEqual(await seen[1]?.request.json(),{accessToken:a.accessToken,deviceId:pc.registration.deviceId,action:"lock"});
+    assert.equal(await beta.revokeMember("native-route-a",nowMs),true);
+    assert.equal((await upgrade(pc.deviceSecret)).status,404);
+    assert.equal((await request(cmd,"POST",{action:"lock"},a.accessToken)).status,401);
+    assert.equal(seen.length,2);
+  }finally{raw.close()}
 });

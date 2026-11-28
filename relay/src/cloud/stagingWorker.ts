@@ -9,7 +9,8 @@ import {
 import { CloudIdentityRepository, type CloudD1Database } from "./identityRepository.js";
 import { CloudPairingRepository } from "./pairingRepository.js";
 import { NativeBetaIdentityRepository } from "./nativeBetaIdentity.js";
-import { authorizeCloudCommandAdmission, authorizeCloudDeviceAdmission, cloudTenantObjectKey } from "./tenantAdmission.js";
+import { authorizeCloudCommandAdmission, authorizeCloudDeviceAdmission, cloudTenantObjectKey, authorizeNativeCloudDeviceAdmission, authorizeNativeCloudCommandAdmission, listNativeDevices, revokeNativeDevice } from "./tenantAdmission.js";
+import { NativeBetaPairingRepository } from "./nativeBetaPairing.js";
 
 /**
  * Entirely separate staging-only Worker entrypoint. The original self-hosted
@@ -35,6 +36,8 @@ type HandlerDependencies = Readonly<{
   now?: () => number;
   /** Candidate identity-only harness; never selected by a deployed env/header. */
   nativeBetaIdentityOnly?: true;
+  /** Explicit candidate entrypoint only; never selected by request or env. */
+  nativeBetaFull?: true;
 }>;
 
 const SECURITY_HEADERS = {
@@ -122,12 +125,15 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
     const nowMs = (deps.now ?? Date.now)();
     const repo = new CloudIdentityRepository(env.CLOUD_DB);
     const pairing = new CloudPairingRepository(env.CLOUD_DB);
-    const native = deps.nativeBetaIdentityOnly === true ? new NativeBetaIdentityRepository(env.CLOUD_DB) : null;
+    const nativeFull = deps.nativeBetaFull === true;
+    const native = nativeFull || deps.nativeBetaIdentityOnly === true ? new NativeBetaIdentityRepository(env.CLOUD_DB) : null;
+    const nativePairing = nativeFull ? new NativeBetaPairingRepository(env.CLOUD_DB) : null;
 
     try {
       // Incomplete native mode must never fall through to old pairing, device,
       // or command paths. This option is only used by the isolated tests.
-      if (native && !((request.method === "GET" && ["/cloud/v1/health", "/cloud/v1/me"].includes(url.pathname)) ||
+      if (native && url.search) return respond(404, { error: "not_found" });
+      if (native && !nativeFull && !((request.method === "GET" && ["/cloud/v1/health", "/cloud/v1/me"].includes(url.pathname)) ||
         (request.method === "POST" && ["/cloud/v1/auth/challenge", "/cloud/v1/auth/apple",
           "/cloud/v1/session/refresh", "/cloud/v1/session/logout"].includes(url.pathname)))) {
         return respond(404, { error: "not_found" });
@@ -200,7 +206,15 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         if (url.pathname === "/cloud/v1/me") {
           return respond(200, { accountId: session.accountId });
         }
-        return respond(200, { devices: await repo.listActiveDevices(session.accountId) });
+        return respond(200, { devices: nativeFull && raw
+          ? await listNativeDevices(env.CLOUD_DB,raw,nowMs)
+          : await repo.listActiveDevices(session.accountId) });
+      }
+
+      if (nativePairing && url.pathname === "/cloud/v1/pairings/start" && request.method === "POST") {
+        const raw = bearerToken(request);
+        const start = raw ? await nativePairing.issueStart(raw,nowMs) : null;
+        return start ? respond(201,start) : respond(401,{error:"unauthenticated"});
       }
 
       // Staging-only pairing. The gate must never ship in user applications.
@@ -215,13 +229,17 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
             typeof body.pollSecretHash !== "string") {
           return respond(400, { error: "invalid_request" });
         }
-        const created = await pairing.create({
+        const registration = {
           deviceId: body.deviceId,
           deviceName: body.deviceName,
           platform: body.platform,
           deviceCredentialHash: body.deviceCredentialHash,
           pollSecretHash: body.pollSecretHash,
-        }, nowMs);
+        } as const;
+        if (nativePairing && typeof body.pairingStart !== "string") return respond(400,{error:"invalid_request"});
+        const created = nativePairing
+          ? await nativePairing.create(body.pairingStart as string,registration,nowMs)
+          : await pairing.create(registration,nowMs);
         return created ? respond(201, created) : respond(409, { error: "pairing_unavailable" });
       }
 
@@ -234,19 +252,22 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
           if (typeof body?.pollSecret !== "string") {
             return respond(400, { error: "invalid_request" });
           }
+          const selected = nativePairing ?? pairing;
           const status = operation === "cancel"
-            ? await pairing.cancel(ticketId, body.pollSecret, nowMs)
-            : await pairing.poll(ticketId, body.pollSecret, nowMs);
+            ? await selected.cancel(ticketId, body.pollSecret, nowMs)
+            : await selected.poll(ticketId, body.pollSecret, nowMs);
           return status ? respond(200, { status }) : respond(404, { error: "not_found" });
         }
 
         const raw = bearerToken(request);
-        const session = raw ? await repo.authenticateAccess(raw, nowMs) : null;
-        if (!session) return respond(401, { error: "unauthenticated" });
+        const session = raw ? await (native ?? repo).authenticateAccess(raw, nowMs) : null;
+        if (!session || !raw) return respond(401, { error: "unauthenticated" });
         if (typeof body?.claimSecret !== "string") {
           return respond(400, { error: "invalid_request" });
         }
-        const preview = await pairing.preview(ticketId, body.claimSecret, nowMs);
+        const preview = nativePairing
+          ? await nativePairing.preview(ticketId,body.claimSecret,raw,nowMs)
+          : await pairing.preview(ticketId, body.claimSecret, nowMs);
         if (!preview) return respond(404, { error: "not_found" });
         if (operation === "preview") return respond(200, preview);
 
@@ -254,9 +275,9 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         if (body.confirmedCode !== preview.verificationCode) {
           return respond(400, { error: "confirmation_required" });
         }
-        const approved = await pairing.approve(
-          ticketId, body.claimSecret, session.accountId, nowMs,
-        );
+        const approved = nativePairing
+          ? await nativePairing.approve(ticketId,body.claimSecret,raw,preview.verificationCode,nowMs)
+          : await pairing.approve(ticketId, body.claimSecret, session.accountId, nowMs);
         return approved ? respond(200, { status: "approved" }) : respond(409, { error: "pairing_unavailable" });
       }
 
@@ -277,7 +298,9 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         }
         const credential = bearerToken(request);
         if (!credential || url.search) return respond(401, { error: "unauthenticated" });
-        const admission = await authorizeCloudDeviceAdmission(env.CLOUD_DB, deviceId, credential);
+        const admission = nativeFull
+          ? await authorizeNativeCloudDeviceAdmission(env.CLOUD_DB,deviceId,credential,nowMs)
+          : await authorizeCloudDeviceAdmission(env.CLOUD_DB, deviceId, credential);
         if (!admission) return respond(404, { error: "not_found" });
         const key = cloudTenantObjectKey(admission);
         const stub = env.CLOUD_TENANTS.get(env.CLOUD_TENANTS.idFromName(key));
@@ -302,10 +325,12 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
       const revokeRoute = /^\/cloud\/v1\/devices\/([a-f0-9-]{36})\/revoke$/.exec(url.pathname);
       if (revokeRoute && request.method === "POST") {
         const raw = bearerToken(request);
-        if (!raw || !(await repo.authenticateAccess(raw, nowMs))) {
+        if (!raw || !(await (native ?? repo).authenticateAccess(raw, nowMs))) {
           return respond(401, { error: "unauthenticated" });
         }
-        if (!revokeRoute[1] || !(await repo.revokeDevice(raw, revokeRoute[1], nowMs))) {
+        if (!revokeRoute[1] || !(nativeFull
+          ? await revokeNativeDevice(env.CLOUD_DB,raw,revokeRoute[1],nowMs)
+          : await repo.revokeDevice(raw,revokeRoute[1],nowMs))) {
           return respond(404, { error: "not_found" });
         }
         return respond(204, null);
@@ -321,9 +346,9 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         if (!body || body.action === undefined) {
           return respond(400, { error: "invalid_request" });
         }
-        const allowed = await authorizeCloudCommandAdmission(
-          env.CLOUD_DB, accessToken, deviceId, body.action, nowMs,
-        );
+        const allowed = nativeFull
+          ? await authorizeNativeCloudCommandAdmission(env.CLOUD_DB,accessToken,deviceId,body.action,nowMs)
+          : await authorizeCloudCommandAdmission(env.CLOUD_DB, accessToken, deviceId, body.action, nowMs);
         if (!allowed.allowed) {
           return respond(allowed.status, { error: allowed.reason });
         }
