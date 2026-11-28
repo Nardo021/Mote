@@ -456,3 +456,31 @@ test("desktop cancellation requires polling proof and prevents later approval", 
     assert.equal((raw.prepare("SELECT COUNT(*) AS n FROM cloud_devices").get() as { n: number }).n, 0);
   } finally { raw.close(); }
 });
+
+test("owner revocation is idempotent, hides device and prevents fresh admission", async () => {
+  const { raw, request, signIn } = harness();
+  try {
+    const a = (await signIn("revoke-owner-a")).login;
+    const b = (await signIn("revoke-owner-b")).login;
+    const desktop = desktopRegistration();
+    const created = await request("/cloud/v1/pairings", "POST", desktop.registration);
+    assert.equal(created.status, 201);
+    assert.equal((await request("/cloud/v1/pairings/" + created.body.ticketId + "/approve", "POST", {
+      claimSecret: created.body.claimSecret, confirmedCode: created.body.verificationCode,
+    }, a.accessToken)).status, 200);
+    const id = desktop.registration.deviceId;
+    const path = "/cloud/v1/devices/" + id + "/revoke";
+    assert.equal((await request(path, "POST")).status, 401);
+    assert.equal((await request(path, "POST", undefined, b.accessToken)).status, 404);
+    assert.equal((await request("/cloud/v1/devices", "GET", undefined, a.accessToken)).body.devices.length, 1);
+    assert.equal((await request(path, "POST", undefined, a.accessToken)).status, 204);
+    assert.equal((await request(path, "POST", undefined, a.accessToken)).status, 204);
+    assert.equal((await request(path, "POST", undefined, b.accessToken)).status, 404);
+    assert.equal((await request("/cloud/v1/devices", "GET", undefined, a.accessToken)).body.devices.length, 0);
+    assert.equal((await request("/cloud/v1/devices/" + id + "/commands", "POST", { action: "lock" }, a.accessToken)).status, 404);
+    assert.equal((raw.prepare("SELECT status FROM cloud_devices WHERE id = ?").get(id) as { status: string }).status, "revoked");
+    assert.equal((await request("/cloud/v1/pairings", "POST", desktop.registration)).status, 409);
+    await request("/cloud/v1/session/logout", "POST", undefined, a.accessToken);
+    assert.equal((await request(path, "POST", undefined, a.accessToken)).status, 401);
+  } finally { raw.close(); }
+});

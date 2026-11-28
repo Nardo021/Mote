@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { hashAppleNonce } from "./appleIdentity.js";
+import { isUuid } from "../utils/ids.js";
 import type { AuthenticatedCloudSession, OwnedCloudDevice } from "./authorization.js";
 
 type SqlValue = string | number | null;
@@ -167,6 +168,28 @@ export class CloudIdentityRepository {
          AND access_expires_at_ms > ? AND expires_at_ms > ?`,
     ).bind(nowMs, tokenHash(rawToken), nowMs, nowMs).run();
     return result.meta.changes === 1;
+  }
+
+  /** Owner and still-valid session are checked inside the same D1 write.
+   * Repeated revocation of an owned device is idempotent; never transfer or
+   * delete the row, which would permit reuse of the device ID. */
+  async revokeDevice(rawToken: string, deviceId: string, nowMs: number): Promise<boolean> {
+    if (!TOKEN_PATTERN.test(rawToken) || !isUuid(deviceId) ||
+        !Number.isSafeInteger(nowMs) || nowMs <= 0) return false;
+    const row = await this.db.prepare(
+      `UPDATE cloud_devices
+       SET status = 'revoked',
+           updated_at_ms = CASE WHEN status = 'active' THEN MAX(updated_at_ms, ?) ELSE updated_at_ms END
+       WHERE id = ? AND EXISTS (
+         SELECT 1 FROM cloud_sessions s
+         JOIN cloud_accounts a ON a.id = s.account_id
+         WHERE s.account_id = cloud_devices.owner_account_id
+           AND s.access_token_hash = ? AND s.access_expires_at_ms > ?
+           AND s.expires_at_ms > ? AND s.revoked_at_ms IS NULL AND a.status = 'active'
+       )
+       RETURNING id`,
+    ).bind(nowMs, deviceId, tokenHash(rawToken), nowMs, nowMs).first<{ id: string }>();
+    return row?.id === deviceId;
   }
 
   async listActiveDevices(ownerAccountId: string): Promise<ReadonlyArray<

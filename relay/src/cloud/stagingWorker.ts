@@ -275,6 +275,21 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         return stub.fetch(new Request(forwarded, { headers }));
       }
 
+      // A D1 tombstone is authoritative for future admissions. Existing
+      // sockets are revalidated on frames/dispatch; this does not recall a
+      // command already sent or guarantee instantaneous disconnect.
+      const revokeRoute = /^\/cloud\/v1\/devices\/([a-f0-9-]{36})\/revoke$/.exec(url.pathname);
+      if (revokeRoute && request.method === "POST") {
+        const raw = bearerToken(request);
+        if (!raw || !(await repo.authenticateAccess(raw, nowMs))) {
+          return respond(401, { error: "unauthenticated" });
+        }
+        if (!revokeRoute[1] || !(await repo.revokeDevice(raw, revokeRoute[1], nowMs))) {
+          return respond(404, { error: "not_found" });
+        }
+        return respond(204, null);
+      }
+
       const commandRoute = /^\/cloud\/v1\/devices\/([a-f0-9-]{36})\/commands$/i.exec(url.pathname);
       if (commandRoute && request.method === "POST") {
         const deviceId = commandRoute[1];
