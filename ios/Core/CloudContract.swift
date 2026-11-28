@@ -128,3 +128,122 @@ public enum CloudResponse {
         }
     }
 }
+
+public struct CloudRefreshTokens: Decodable {
+    public let accessToken: String
+    public let refreshToken: String
+    public let accessExpiresAtMs: Int64
+    public let refreshExpiresAtMs: Int64
+}
+private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        // Do not forward credentials to redirected origins.
+        completionHandler(nil)
+    }
+}
+
+/// Typed HTTP adapter for future integration. Not wired to the app until a
+/// trusted deployed service and real Apple app identity have been verified.
+/// Does not accept the operator-only staging gate or retry lock requests.
+public final class CloudAPI {
+    private let routes: CloudRoutes
+    private let session: URLSession
+
+    public init(trustedOrigin: URL) throws {
+        routes = try CloudRoutes(origin: trustedOrigin)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 20
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+    }
+    deinit { session.invalidateAndCancel() }
+
+    public func challenge() async throws -> CloudChallenge {
+        try await decode(CloudChallenge.self, url: routes.challenge(), method: "POST", expected: 201)
+    }
+    public func signIn(identityToken: String, challengeId: String) async throws -> CloudSession {
+        try await decode(CloudSession.self, url: routes.apple(), method: "POST",
+                         body: ["identityToken": identityToken, "challengeId": challengeId], expected: 200)
+    }
+    public func refresh(token: String) async throws -> CloudRefreshTokens {
+        try await decode(CloudRefreshTokens.self, url: routes.refresh(), method: "POST",
+                         body: ["refreshToken": token], expected: 200)
+    }
+    public func devices(token: String) async throws -> [CloudDevice] {
+        struct List: Decodable { let devices: [CloudDevice] }
+        return try await decode(List.self, url: routes.devices(), method: "GET",
+                                token: token, expected: 200).devices
+    }
+    public func preview(_ pairing: PairingPayload, token: String) async throws -> PairingPreview {
+        guard let id = UUID(uuidString: pairing.ticketId) else { throw CloudError.invalidPairing }
+        return try await decode(PairingPreview.self, url: routes.pairing(id, approve: false),
+                                method: "POST", token: token, body: ["claimSecret": pairing.claimSecret],
+                                expected: 200)
+    }
+    public func approve(_ pairing: PairingPayload, code: String, token: String) async throws {
+        struct Approval: Decodable { let status: String }
+        guard let id = UUID(uuidString: pairing.ticketId) else { throw CloudError.invalidPairing }
+        let result = try await decode(Approval.self, url: routes.pairing(id, approve: true),
+                                      method: "POST", token: token,
+                                      body: ["claimSecret": pairing.claimSecret, "confirmedCode": code],
+                                      expected: 200)
+        guard result.status == "approved" else { throw CloudError.invalidResponse }
+    }
+    public func lock(_ deviceId: UUID, token: String) async throws -> LockOutcome {
+        let (status, data) = try await send(routes.lock(deviceId), method: "POST", token: token,
+                                            body: ["action": "lock"])
+        return try CloudResponse.lock(status: status, data: data)
+    }
+    public func logout(token: String) async throws {
+        let (status, _) = try await send(routes.logout(), method: "POST", token: token)
+        try checkStatus(status, expected: 204)
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, url: URL, method: String,
+                                      token: String? = nil, body: [String: String]? = nil,
+                                      expected: Int) async throws -> T {
+        let (status, data) = try await send(url, method: method, token: token, body: body)
+        try checkStatus(status, expected: expected)
+        do { return try JSONDecoder().decode(type, from: data) }
+        catch { throw CloudError.invalidResponse }
+    }
+    private func checkStatus(_ status: Int, expected: Int) throws {
+        guard status != expected else { return }
+        switch status {
+        case 401: throw CloudError.unauthenticated
+        case 404: throw CloudError.notFound
+        case 503: throw CloudError.unavailable
+        default: throw CloudError.rejected
+        }
+    }
+    private func send(_ url: URL, method: String, token: String? = nil,
+                      body: [String: String]? = nil) async throws -> (Int, Data) {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token {
+            guard (32...128).contains(token.utf8.count), token.utf8.allSatisfy({
+                (65...90).contains($0) || (97...122).contains($0) ||
+                (48...57).contains($0) || $0 == 45 || $0 == 95
+            }) else { throw CloudError.unauthenticated }
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(body)
+        }
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await session.data(for: request) }
+        catch { throw CloudError.transport }
+        guard let http = response as? HTTPURLResponse, data.count <= 1_048_576,
+              http.url == url else { throw CloudError.invalidResponse }
+        return (http.statusCode, data)
+    }
+}
