@@ -12,6 +12,10 @@ import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import http from "node:http";
+import https from "node:https";
+import { X509Certificate } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { once } from "node:events";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const config = "cloud/wrangler.integration.ci.jsonc";
@@ -30,6 +34,10 @@ const A = randomUUID(), B = randomUUID(), DA = randomUUID(), DB = randomUUID();
 const now = Date.now();
 const hash = value => createHash("sha256").update(value).digest("hex");
 let worker;
+let proxy;
+const proxySockets = new Set();
+const windowsClient = process.argv.includes('--windows-client');
+if (windowsClient && (process.platform !== 'win32' || process.env.CI !== 'true')) throw new Error('Windows client integration is restricted to a disposable Windows CI runner');
 let createdVars = false;
 let workerOutput = "";
 const env = {
@@ -180,6 +188,81 @@ async function awaitServer() {
   }
   throw new Error("Local workerd failed to become ready: " + workerOutput.slice(-2000));
 }
+// Test-only TLS ingress. The synthetic gate stays in this process. No system
+// trust-store changes, live Cloudflare calls or shared production credentials.
+async function runWindowsClient() {
+  const keyPath = join(state, "loopback-key.pem");
+  const certPath = join(state, "loopback-cert.pem");
+  const gitOpenSsl = "C:\\Program Files\\Git\\usr\\bin\\openssl.exe";
+  const gen = spawnSync(existsSync(gitOpenSsl) ? gitOpenSsl : "openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", keyPath,
+    "-out", certPath, "-days", "1", "-subj", "/CN=127.0.0.1",
+    "-addext", "subjectAltName=IP:127.0.0.1",
+  ], { stdio: "ignore", timeout: 30_000 });
+  if (gen.status !== 0) throw new Error("Loopback certificate generation failed");
+  const cert = readFileSync(certPath);
+  const pin = new X509Certificate(cert).fingerprint256.replaceAll(":", "");
+  function forwardHeaders(req) {
+    const headers = { ...req.headers, host: "127.0.0.1:" + port };
+    delete headers["x-mote-cloud-internal"];
+    delete headers["x-mote-cloud-owner"];
+    headers["x-mote-staging-gate"] = gate;
+    return headers;
+  }
+  function allowed(req) {
+    return typeof req.url === "string" && req.url.startsWith("/cloud/v1/") &&
+      !req.url.includes("?") && !req.url.includes("#") && !req.url.includes("\\");
+  }
+  proxy = https.createServer({ key: readFileSync(keyPath), cert }, (req, res) => {
+    if (!allowed(req)) { res.writeHead(404).end(); return; }
+    const upstream = http.request({ host: "127.0.0.1", port, path: req.url,
+      method: req.method, headers: forwardHeaders(req) }, response => {
+      res.writeHead(response.statusCode, response.headers); response.pipe(res);
+    });
+    upstream.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    req.pipe(upstream);
+  });
+  proxy.on("connection", socket => {
+    proxySockets.add(socket); socket.once("close", () => proxySockets.delete(socket));
+  });
+  proxy.on("upgrade", (req, socket, head) => {
+    if (!allowed(req)) { socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"); return; }
+    const upstream = http.request({ host: "127.0.0.1", port, path: req.url,
+      method: req.method, headers: forwardHeaders(req) });
+    upstream.once("upgrade", (response, peer, initial) => {
+      proxySockets.add(peer); peer.once("close", () => proxySockets.delete(peer));
+      let headers = "HTTP/1.1 101 Switching Protocols\r\n";
+      for (let i = 0; i < response.rawHeaders.length; i += 2)
+        headers += response.rawHeaders[i] + ": " + response.rawHeaders[i + 1] + "\r\n";
+      socket.write(headers + "\r\n");
+      if (initial.length) socket.write(initial);
+      if (head.length) peer.write(head);
+      socket.on("error", () => peer.destroy());
+      peer.on("error", () => socket.destroy());
+      socket.on("close", () => peer.destroy());
+      peer.on("close", () => socket.destroy());
+      socket.pipe(peer); peer.pipe(socket);
+    });
+    upstream.once("response", response => {
+      response.resume();
+      socket.end("HTTP/1.1 " + response.statusCode + " Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    });
+    upstream.once("error", () => socket.destroy());
+    upstream.end();
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const child = spawn("dotnet", [
+    "test", "windows/tests/Mote.Windows.IntegrationTests/Mote.Windows.IntegrationTests.csproj",
+    "--configuration", "Release", "--filter", "FullyQualifiedName~CloudWorkerdEndToEndTests", "--verbosity", "normal",
+  ], { cwd: root, env: { ...env, MOTE_CLOUD_E2E_ORIGIN: "https://127.0.0.1:" + proxy.address().port + "/",
+    MOTE_CLOUD_E2E_PIN: pin, MOTE_CLOUD_E2E_OWNER_TOKEN: tokenA, MOTE_CLOUD_E2E_OTHER_TOKEN: tokenB },
+    stdio: "inherit" });
+  const [code] = await once(child, "exit");
+  assert.equal(code, 0, "Windows Cloud integration failed");
+  console.log("CLOUD_WINDOWS_WORKER_TLS_PASS: pairing, approved identity, WSS, lock result, offline, revoke");
+}
+
 async function main() {
   if (existsSync(devVars)) {
     throw new Error("Refusing to overwrite any existing .dev.vars");
@@ -263,12 +346,19 @@ async function main() {
   }
   await new Promise(resolve=>setTimeout(resolve,350));
   assert.equal((await command(tokenA,DA)).status,409,"Disconnected commands must not queue");
+  if (windowsClient) await runWindowsClient();
   console.log("CLOUD_WORKER_LOCAL_REALTIME_PASS: D1+DO+WebSocket auth/lock/owner/offline");
 }
 try {await main();}
 catch(error){ console.error("CLOUD_WORKER_LOCAL_REALTIME_FAIL: "+String(error?.message??error));process.exitCode=1; }
 finally{
-  if(worker){worker.kill("SIGTERM");}
+  for (const socket of proxySockets) socket.destroy();
+  if(proxy) proxy.close();
+  if(worker){
+    if (process.platform === "win32" && worker.pid)
+      spawnSync("taskkill", ["/PID", String(worker.pid), "/T", "/F"], { stdio: "ignore", timeout: 15_000 });
+    else worker.kill("SIGTERM");
+  }
   if(createdVars){try{unlinkSync(devVars);}catch{}}
   rmSync(state,{recursive:true,force:true});
 }

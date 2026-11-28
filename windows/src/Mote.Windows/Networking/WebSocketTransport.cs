@@ -15,10 +15,15 @@ public sealed class WebSocketTransport : IMessageTransport, IAsyncDisposable
     private ClientWebSocket? _socket;
     private HttpMessageInvoker? _cloudInvoker;
     private readonly CloudSocketPolicy? _cloud;
+    private readonly Func<SocketsHttpHandler>? _cloudHandlerFactory;
     private bool _firstFrameSent;
 
     public WebSocketTransport() { }
-    internal WebSocketTransport(CloudSocketPolicy cloud) { _cloud = cloud; }
+    internal WebSocketTransport(CloudSocketPolicy cloud, Func<SocketsHttpHandler>? handlerFactory = null)
+    {
+        _cloud = cloud;
+        _cloudHandlerFactory = handlerFactory;
+    }
 
     public async Task ConnectAsync(Uri uri, CancellationToken cancellationToken)
     {
@@ -36,11 +41,10 @@ public sealed class WebSocketTransport : IMessageTransport, IAsyncDisposable
             {
                 socket.Options.SetRequestHeader("Authorization", _cloud.Authorization);
                 socket.Options.CollectHttpResponseDetails = true;
-                invoker = new HttpMessageInvoker(new SocketsHttpHandler
-                {
-                    AllowAutoRedirect = false,
-                    UseCookies = false,
-                });
+                var handler = _cloudHandlerFactory?.Invoke() ?? new SocketsHttpHandler();
+                handler.AllowAutoRedirect = false;
+                handler.UseCookies = false;
+                invoker = new HttpMessageInvoker(handler);
                 await socket.ConnectAsync(uri, invoker, budget.Token).ConfigureAwait(false);
             }
         }

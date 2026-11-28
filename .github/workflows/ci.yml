@@ -138,7 +138,7 @@ jobs:
           dotnet-version: 10.0.x
       - name: Restore
         working-directory: windows
-        run: dotnet restore Mote.Windows.sln
+        run: dotnet restore Mote.Windows.sln -p:NuGetAuditMode=all -p:NuGetAuditLevel=low
       - name: Build
         working-directory: windows
         run: dotnet build Mote.Windows.sln --configuration Release --no-restore
@@ -181,7 +181,9 @@ jobs:
       - name: Build Dashboard assets
         run: npm run build --prefix dashboard
       - name: Test
-        run: dotnet test windows/tests/Mote.Windows.IntegrationTests/Mote.Windows.IntegrationTests.csproj --configuration Release --verbosity normal
+        run: dotnet test windows/tests/Mote.Windows.IntegrationTests/Mote.Windows.IntegrationTests.csproj --configuration Release --verbosity normal --filter FullyQualifiedName~RealRelayEndToEndTests
+      - name: Cloud Windows TLS and workerd integration
+        run: node cloud/scripts/test-local-realtime.mjs --windows-client
 
   cloud-staging:
     name: Mote Cloud staging / bundle (dry-run)

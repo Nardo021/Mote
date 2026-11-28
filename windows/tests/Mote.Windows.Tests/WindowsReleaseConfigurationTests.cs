@@ -16,7 +16,13 @@ public class WindowsReleaseConfigurationTests
         Assert.Contains("<PublishTrimmed>false</PublishTrimmed>", project, StringComparison.Ordinal);
         Assert.Contains("<PublishReadyToRun>false</PublishReadyToRun>", project, StringComparison.Ordinal);
         Assert.Contains("<GenerateAssemblyCompanyAttribute>false</GenerateAssemblyCompanyAttribute>", project, StringComparison.Ordinal);
-        Assert.DoesNotContain("PackageReference", project, StringComparison.Ordinal);
+        var packages = System.Xml.Linq.XDocument.Parse(project).Descendants("PackageReference").ToArray();
+        var qr = Assert.Single(packages);
+        Assert.Equal("QRCoder", (string?)qr.Attribute("Include"));
+        Assert.Equal("1.9.0", (string?)qr.Attribute("Version"));
+        Assert.Null(qr.Attribute("Condition"));
+        Assert.Equal(2, qr.Attributes().Count());
+        Assert.Empty(qr.Elements());
         Assert.DoesNotContain("win-arm64", project, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("win-x86", project, StringComparison.OrdinalIgnoreCase);
 

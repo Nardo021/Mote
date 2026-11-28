@@ -8,7 +8,13 @@ public class ProductionBoundaryTests
         var project = ReadProduction("Mote.Windows.csproj");
         var manifest = ReadProduction("app.manifest");
 
-        Assert.DoesNotContain("PackageReference", project, StringComparison.Ordinal);
+        var packages = System.Xml.Linq.XDocument.Parse(project).Descendants("PackageReference").ToArray();
+        var qr = Assert.Single(packages);
+        Assert.Equal("QRCoder", (string?)qr.Attribute("Include"));
+        Assert.Equal("1.9.0", (string?)qr.Attribute("Version"));
+        Assert.Null(qr.Attribute("Condition"));
+        Assert.Equal(2, qr.Attributes().Count());
+        Assert.Empty(qr.Elements());
         Assert.DoesNotContain("WindowsServices", project, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("ServiceProcess", project, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("asInvoker", manifest, StringComparison.Ordinal);
