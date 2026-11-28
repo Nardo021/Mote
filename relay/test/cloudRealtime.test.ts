@@ -344,3 +344,37 @@ test("gateway derives provisional WS tenant and lock tenant from D1 only", async
     assert.equal(captured.length, 2);
   } finally { raw.close(); }
 });
+
+test("stale heartbeat fails closed before the alarm runs", async () => {
+  const { raw, db } = fixture();
+  let clock = nowMs;
+  try {
+    const identity = new CloudIdentityRepository(db);
+    const tokens = await identity.issueSession(A, nowMs);
+    const hub = new CloudTenantRealtime(db, A, () => clock);
+    const socket = await socketFor(hub, DA, GA);
+    clock += 90_001;
+    assert.deepEqual(await hub.command(tokens.accessToken, DA, "lock"), {
+      httpStatus: 409, status: "offline",
+    });
+    assert.equal(socket.sent.filter(line => JSON.parse(line).type === "command").length, 0);
+    assert.equal(socket.closed.at(-1)?.code, 4408);
+  } finally { raw.close(); }
+});
+
+test("late device authentication is rejected even before alarm sweep", async () => {
+  const { raw, db } = fixture();
+  let clock = nowMs;
+  try {
+    const hub = new CloudTenantRealtime(db, A, () => clock);
+    const socket = new MockSocket();
+    hub.accept(socket, DA);
+    clock += 5_001;
+    await hub.onMessage(socket, JSON.stringify({
+      type: "auth", version: 1, device_id: DA,
+      credential: GA, platform: "windows", actions: ["lock"],
+    }));
+    assert.equal(socket.sent.length, 0);
+    assert.equal(socket.closed.at(-1)?.code, 4401);
+  } finally { raw.close(); }
+});
