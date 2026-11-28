@@ -3,6 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import { isUuid } from "../utils/ids.js";
 import type { CloudD1Database } from "./identityRepository.js";
+import { authorizeCloudDeviceAdmission } from "./tenantAdmission.js";
 import {
   CloudTenantRealtime,
   type CloudRealtimeSocket,
@@ -83,28 +84,24 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
       return reply(404, { error: "not_found" });
     }
     const owner = request.headers.get("X-Mote-Cloud-Owner") ?? "";
-    if (!(await this.bindOwner(owner)) || !this.#realtime || !this.env.CLOUD_DB) {
-      return reply(404, { error: "not_found" });
-    }
+    if (!isUuid(owner) || !this.env.CLOUD_DB) return reply(404, { error: "not_found" });
     const url = new URL(request.url);
 
     if (request.method === "GET" && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
       const match = /^\/internal\/ws\/([0-9a-f-]{36})$/i.exec(url.pathname);
       if (!match || !match[1] || !isUuid(match[1])) return reply(404, { error: "not_found" });
       const deviceId = match[1];
-      // This is a provisional route, NOT authenticated admission. The
-      // following Protocol v1 auth frame must prove the device credential.
-      const row = await this.env.CLOUD_DB.prepare(
-        `SELECT d.id FROM cloud_devices d JOIN cloud_accounts a
-         ON a.id = d.owner_account_id
-         WHERE d.id = ? AND d.owner_account_id = ? AND d.status = 'active'
-           AND a.status = 'active'`,
-      ).bind(deviceId, owner).first<{ id: string }>();
-      if (!row) return reply(404, { error: "not_found" });
+      const authorization = request.headers.get("Authorization");
+      const credential = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
+      const admission = await authorizeCloudDeviceAdmission(this.env.CLOUD_DB, deviceId, credential);
+      if (!admission || admission.tenantAccountId !== owner ||
+          !(await this.bindOwner(owner)) || !this.#realtime) {
+        return reply(404, { error: "not_found" });
+      }
       const pair = new WebSocketPair();
       const [client, server] = [pair[0], pair[1]];
       this.ctx.acceptWebSocket(server);
-      this.#realtime.accept(asCloudSocket(server), deviceId);
+      this.#realtime.accept(asCloudSocket(server), deviceId, credential);
       await this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -126,6 +123,9 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
           typeof record.deviceId !== "string" ||
           record.action !== "lock") {
         return reply(400, { error: "invalid_request" });
+      }
+      if (!(await this.bindOwner(owner)) || !this.#realtime) {
+        return reply(404, { error: "not_found" });
       }
       const outcome = await this.#realtime.command(
         record.accessToken, record.deviceId, record.action,

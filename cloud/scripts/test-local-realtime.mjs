@@ -130,7 +130,7 @@ class NativeWs {
   }
   close() { if (!this.closed) {this.socket.write(wsFrame({}, 8)); this.socket.end();} }
 }
-function connect(deviceId, forgedHeaders = false) {
+function connect(deviceId, credential, forgedHeaders = false) {
   return new Promise((resolve, reject) => {
     const req = http.request({
       host: "127.0.0.1", port,
@@ -141,6 +141,7 @@ function connect(deviceId, forgedHeaders = false) {
         "Sec-WebSocket-Version": "13",
         "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
         "X-Mote-Staging-Gate": gate,
+        ...(credential ? { Authorization: `Bearer ${credential}` } : {}),
         ...(forgedHeaders ? { "X-Mote-Cloud-Owner": B,
           "X-Mote-Cloud-Internal": "forged-by-desktop" } : {}),
       },
@@ -219,12 +220,14 @@ async function main() {
   });
   assert.equal((await command(tokenA, DA)).status, 409, "Offline must not enqueue");
   assert.equal((await command(tokenB, DA)).status, 404, "Other tenant must be denied");
-  const wrong = await connect(DA);
+  await assert.rejects(connect(DA), /WebSocket HTTP 401/);
+  await assert.rejects(connect(DA, credentialB), /WebSocket HTTP 404/);
+  const wrong = await connect(DA, credentialA);
   wrong.send({type:"auth",version:1,device_id:DA,credential:credentialB,platform:"windows",actions:["lock"]});
   await new Promise(resolve => setTimeout(resolve, 300));
   assert.ok(wrong.closed, "Incorrect device proof must disconnect");
   // Verify caller-controlled internal headers cannot redirect the tenant.
-  const device = await connect(DA, true);
+  const device = await connect(DA, credentialA, true);
   try {
     device.send({type:"auth",version:1,device_id:DA,credential:credentialA,platform:"windows",actions:["lock"]});
     const auth = await device.waitFor(x => x.type === "auth_result");
@@ -241,7 +244,7 @@ async function main() {
     assert.equal((await command(tokenB, DA)).status,404);
     // Both tenants are simultaneously connected: B cannot receive A's
     // command and an independent B command cannot reach A's socket.
-    const deviceB = await connect(DB);
+    const deviceB = await connect(DB, credentialB);
     try {
       deviceB.send({type:"auth",version:1,device_id:DB,
         credential:credentialB,platform:"macos",actions:["lock"]});

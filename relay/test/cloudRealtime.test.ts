@@ -80,7 +80,7 @@ class MockSocket implements CloudRealtimeSocket {
 
 async function socketFor(hub: CloudTenantRealtime, deviceId: string, credential: string) {
   const socket = new MockSocket();
-  hub.accept(socket, deviceId);
+  hub.accept(socket, deviceId, credential);
   await hub.onMessage(socket, JSON.stringify({
     type: "auth", version: 1, device_id: deviceId,
     credential, platform: "windows", actions: ["lock"],
@@ -266,7 +266,7 @@ test("expired command results cannot convert timed-out locks into success", asyn
   } finally { raw.close(); }
 });
 
-test("gateway derives provisional WS tenant and lock tenant from D1 only", async () => {
+test("gateway authenticates WS before tenant lookup and derives lock tenant from D1 only", async () => {
   const { raw, db } = fixture();
   try {
     const identity = new CloudIdentityRepository(db);
@@ -321,24 +321,30 @@ test("gateway derives provisional WS tenant and lock tenant from D1 only", async
       accessToken: a.accessToken, deviceId: DA, action: "lock",
     });
 
-    const ws = await handler(new Request(
+    const upgrade = (credential?: string) => handler(new Request(
       `https://staging.test/cloud/v1/ws/device/${DA}`, {
         method: "GET", headers: {
           "Upgrade": "websocket", "X-Mote-Staging-Gate": gate,
           "X-Mote-Cloud-Owner": B, "X-Mote-Cloud-Internal": "forged-value",
+          ...(credential ? { Authorization: `Bearer ${credential}` } : {}),
         },
       }), env);
+    assert.equal((await upgrade()).status, 401);
+    assert.equal((await upgrade(GB)).status, 404);
+    assert.equal(captured.length, 1, "Unauthorized upgrade must never reach a tenant");
+    const ws = await upgrade(GA);
     assert.equal(ws.status, 409); // mocked internal endpoint, no real upgrade
     assert.equal(captured[1]?.key, `mote-cloud-account:${A}`);
     assert.equal(captured[1]?.request.headers.get("X-Mote-Cloud-Owner"), A);
     assert.equal(captured[1]?.request.headers.get("X-Mote-Cloud-Internal"), internal);
     assert.equal(captured[1]?.request.headers.get("X-Mote-Staging-Gate"), null);
+    assert.equal(captured[1]?.request.headers.get("Authorization"), `Bearer ${GA}`);
     assert.equal(captured[1]?.request.url.endsWith(`/internal/ws/${DA}`), true);
 
     // Unknown devices cannot choose an arbitrary tenant by guessing owner IDs.
     const unknown = await handler(new Request(
       "https://staging.test/cloud/v1/ws/device/88888888-8888-4888-8888-888888888888", {
-        headers: { Upgrade: "websocket", "X-Mote-Staging-Gate": gate },
+        headers: { Upgrade: "websocket", "X-Mote-Staging-Gate": gate, Authorization: `Bearer ${GA}` },
       }), env);
     assert.equal(unknown.status, 404);
     assert.equal(captured.length, 2);
@@ -368,11 +374,26 @@ test("late device authentication is rejected even before alarm sweep", async () 
   try {
     const hub = new CloudTenantRealtime(db, A, () => clock);
     const socket = new MockSocket();
-    hub.accept(socket, DA);
+    hub.accept(socket, DA, GA);
     clock += 5_001;
     await hub.onMessage(socket, JSON.stringify({
       type: "auth", version: 1, device_id: DA,
       credential: GA, platform: "windows", actions: ["lock"],
+    }));
+    assert.equal(socket.sent.length, 0);
+    assert.equal(socket.closed.at(-1)?.code, 4401);
+  } finally { raw.close(); }
+});
+
+test("first auth frame cannot substitute a rotated credential after upgrade", async () => {
+  const { raw, db } = fixture();
+  try {
+    const hub = new CloudTenantRealtime(db, A, () => nowMs);
+    const socket = new MockSocket();
+    hub.accept(socket, DA, GA);
+    raw.prepare("UPDATE cloud_devices SET credential_hash = ? WHERE id = ?").run(sha256(GA2), DA);
+    await hub.onMessage(socket, JSON.stringify({
+      type: "auth", version: 1, device_id: DA, credential: GA2, platform: "windows", actions: ["lock"],
     }));
     assert.equal(socket.sent.length, 0);
     assert.equal(socket.closed.at(-1)?.code, 4401);

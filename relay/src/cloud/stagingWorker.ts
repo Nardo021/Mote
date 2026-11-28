@@ -8,7 +8,7 @@ import {
 } from "./appleIdentity.js";
 import { CloudIdentityRepository, type CloudD1Database } from "./identityRepository.js";
 import { CloudPairingRepository } from "./pairingRepository.js";
-import { authorizeCloudCommandAdmission } from "./tenantAdmission.js";
+import { authorizeCloudCommandAdmission, authorizeCloudDeviceAdmission, cloudTenantObjectKey } from "./tenantAdmission.js";
 
 /**
  * Entirely separate staging-only Worker entrypoint. The original self-hosted
@@ -238,9 +238,9 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
       }
 
 
-      // The public WS URL contains ONLY a device UUID. It is a provisional
-      // D1 owner lookup; the target DO must independently verify the v1
-      // device auth frame credential BEFORE admitting the socket.
+      // Authenticate the upgrade before resolving any tenant. The original
+      // credential is forwarded only on the internal server-to-DO request;
+      // the DO independently verifies it and binds the first frame to it.
       const wsRoute = /^\/cloud\/v1\/ws\/device\/([a-f0-9-]{36})$/i.exec(url.pathname);
       if (wsRoute && request.method === "GET") {
         if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
@@ -252,13 +252,11 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
             env.MOTE_CLOUD_INTERNAL_SECRET.length < 32) {
           return respond(503, { error: "service_unavailable" });
         }
-        const row = await env.CLOUD_DB.prepare(
-          `SELECT d.owner_account_id FROM cloud_devices d
-           JOIN cloud_accounts a ON a.id = d.owner_account_id
-           WHERE d.id = ? AND d.status = 'active' AND a.status = 'active'`,
-        ).bind(deviceId).first<{ owner_account_id: string }>();
-        if (!row) return respond(404, { error: "not_found" });
-        const key = `mote-cloud-account:${row.owner_account_id}`;
+        const credential = bearerToken(request);
+        if (!credential || url.search) return respond(401, { error: "unauthenticated" });
+        const admission = await authorizeCloudDeviceAdmission(env.CLOUD_DB, deviceId, credential);
+        if (!admission) return respond(404, { error: "not_found" });
+        const key = cloudTenantObjectKey(admission);
         const stub = env.CLOUD_TENANTS.get(env.CLOUD_TENANTS.idFromName(key));
         // Copy the original upgrade request (including WebSocket handshake),
         // but REPLACE all privileged headers with server-owned values.
@@ -270,7 +268,8 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         headers.delete("X-Mote-Cloud-Internal");
         headers.delete("X-Mote-Cloud-Owner");
         headers.set("X-Mote-Cloud-Internal", env.MOTE_CLOUD_INTERNAL_SECRET);
-        headers.set("X-Mote-Cloud-Owner", row.owner_account_id);
+        headers.set("X-Mote-Cloud-Owner", admission.tenantAccountId);
+        headers.set("Authorization", `Bearer ${credential}`);
         return stub.fetch(new Request(forwarded, { headers }));
       }
 
