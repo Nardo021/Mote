@@ -391,9 +391,10 @@ test("first auth frame cannot substitute a rotated credential after upgrade", as
     const hub = new CloudTenantRealtime(db, A, () => nowMs);
     const socket = new MockSocket();
     hub.accept(socket, DA, GA);
-    raw.prepare("UPDATE cloud_devices SET credential_hash = ? WHERE id = ?").run(sha256(GA2), DA);
+    const rotatedCredential = randomBytes(32).toString("base64url");
+    raw.prepare("UPDATE cloud_devices SET credential_hash = ? WHERE id = ?").run(sha256(rotatedCredential), DA);
     await hub.onMessage(socket, JSON.stringify({
-      type: "auth", version: 1, device_id: DA, credential: GA2, platform: "windows", actions: ["lock"],
+      type: "auth", version: 1, device_id: DA, credential: rotatedCredential, platform: "windows", actions: ["lock"],
     }));
     assert.equal(socket.sent.length, 0);
     assert.equal(socket.closed.at(-1)?.code, 4401);
