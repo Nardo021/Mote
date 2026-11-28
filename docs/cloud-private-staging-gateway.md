@@ -1,4 +1,25 @@
-# Private staging ingress — draft, not deployed
+# Private staging ingress — native beta decision
+
+## 2026-11-28 — owner decision: no WARP / Cloudflare One Client
+
+**Accepted product constraint:** Neither private testers nor public users are required to install Cloudflare One Client, enroll a device into Zero Trust, or configure a VPN. The earlier Access/WARP approach is superseded, not a pending task. The existing Access JWT gateway code and CI are historical implementation evidence, not acceptance of the replacement.
+
+**Verified remote baseline:** CI #88 (a8c5a6d) deployed both disabled Workers. Backend version 61d4dfc6-701a-45c5-ae59-7ad2619778d8, gateway version d63e6623-645b-4139-a867-f5a2b35cc256. No routes, custom domains or previews. Existing Mote-specific Access app was created and org WARP session duration set to 24h with global WARP default false. No enrollment application or enrolled devices were found. Leave these existing settings and both disabled Workers intact until a separately approved transition; do not create enrollment rules or enable Access bypass.
+
+## Replacement design (proposed, implementation and tests pending)
+
+- Retain native Apple authentication, challenge/nonce binding, server-side account/device credentials, D1/DO isolation, exact HTTPS host and route/method allowlist, private Service Binding, server-only gate/internal secret, header stripping and direct 101 forwarding. Existing Access JWT is no longer a required client credential. No fixed beta secret, Access token, or API key in desktop/mobile bundles.
+- Private beta admission is enforced by backend state, not by hidden URLs, client flags, email alone, or possession of an Apple ID. Use verified Apple issuer/audience/subject plus server-side tester membership. Proposed bootstrap: operator issues a short-lived single-use high-entropy invitation, stored as a hash with purpose, expiry and atomic consumption; redemption is coupled to verified Apple identity and account/session issuance. Never authorize by unverified email or store raw Apple tokens/invites.
+- Separate pre-auth desktop pairing creation from authorized claim: proposed one-time, bounded-lifetime pairing-start authorization issued by an already admitted iOS account; desktop receives it through a deliberate beta-only user action, and only then creates the existing QR ticket. Keep QR secret, independent polling proof, device proof and visual confirmation; bind approval to the intended beta account. Reject replay, expiry, cross-account claims, and old unscoped pending tickets. The permanent public onboarding UX is a separate decision, not a requirement to type credentials routinely.
+- Protect unauthenticated challenge/invitation/pairing entry points with bounded bodies, expiry, per-source plus global quotas, atomic rate enforcement, and fail-closed dependency errors before enabling a reachable host. Apply membership/revocation checks to sessions, pairing, device connections and lock admission; address existing sockets and dispatch races. No offline queue, unlock or arbitrary commands.
+- Do not merely remove Access JWT checks and inject the gate for every request. Define a new native gateway/backend contract, tests and separate disabled deployment/transition script. Test missing/invalid/replayed invites, nonmember Apple identities, expired/revoked membership, rate limits, spoofed headers, native HTTP/real service-binding 101, cross-account/device proof, revocation and lock/offline boundaries. Existing CI #87/#88 does not prove native beta admission.
+- Only after the replacement passes local/CI acceptance: independently review actual Cloudflare configuration, switch the dedicated hostname away from Access with separate authorization while backend/gateway are disabled; no other apps or organizational settings changed; verify disabled responses and absence of alternate ingress. Then separately approve controlled enablement and real iOS/Windows test. Public release remains blocked. The unused Mote Access app and organization session setting are cleanup candidates, not automatic deletions/rollback.
+
+---
+
+## Historical Access/WARP implementation (superseded)
+
+The following original document is retained as historical evidence; its instructions to enroll WARP or run the first-deploy script are NOT current actions. Both Workers are now deployed disabled; never repeat the first-upgrade script.
 
 2026-11-28. Base: Windows Cloud TLS E2E passed on CI #85 (207dfbd); remaining CI jobs must finish. No Cloudflare mutations in this PR.
 
