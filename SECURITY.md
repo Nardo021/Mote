@@ -38,5 +38,5 @@ Mote 是个人用的远程动作系统。它不是远程 shell。当前唯一动
 - 管理员是独立的用户名和密码。首次管理员来自 `MOTE_ADMIN_PASSWORD`，不是管理 CLI。
 - 配对在已认证的 WebSocket 上交凭据。Relay 只存哈希。
 - Cloudflare 提供计算和 TLS 终结。Cloudflare Access 不是 Mote 的认证。
-- Mac 凭据在钥匙串，service 为 `com.nardo021.mote`。旧的 `com.example.mote` 只在一次性迁移里读取。
+- Mac 凭据在钥匙串，service 为 `me.yanze.mote`。历史 `com.nardo021.mote` 和 `com.example.mote` 只作为迁移输入。
 - 应用沙盒关闭。锁屏使用私有 `login.framework` 符号，失败时才回退到辅助功能下的 Control-Command-Q。这可能影响 Developer ID 公证，见 [docs/release.md](docs/release.md)。不要为了公证关掉 Hardened Runtime，也不要改回任意进程可读的钥匙串 ACL。

@@ -141,7 +141,7 @@ npm run worker:dry-run
 
 ## macOS 测试
 
-Xcode 工程是 `macos/Mote.xcodeproj`。Scheme 是 `Mote`。应用显示名 **Mote**，Bundle ID 是 `com.nardo021.mote`（钥匙串 service 和 OSLog subsystem 相同），macOS 14+，Swift 6。Team ID 不入库。沙盒关闭，Hardened Runtime 打开。见 [macos/README.md](../macos/README.md)。
+Xcode 工程是 `macos/Mote.xcodeproj`。Scheme 是 `Mote`。应用显示名 **Mote**，Bundle ID 是 `me.yanze.mote`（钥匙串 service 和 OSLog subsystem 相同），macOS 14+，Swift 6。Team ID 不入库。沙盒关闭，Hardened Runtime 打开。见 [macos/README.md](../macos/README.md)。
 
 默认测试计划 `Mote-Safe` 编译全部 XCTest，并跳过 `LockActionLiveTests`。`LockActionTests` 只注入闭包，不会锁屏。副作用计划 `Mote-SideEffect` 只包含那个跳过的类；类内部还要求 `MOTE_RUN_SIDE_EFFECT_TESTS=1`，而且不调用锁屏函数。
 
@@ -149,7 +149,7 @@ Xcode 工程是 `macos/Mote.xcodeproj`。Scheme 是 `Mote`。应用显示名 **M
 xcodebuild -project macos/Mote.xcodeproj -scheme Mote -testPlan Mote-Safe -destination 'platform=macOS' test
 ```
 
-真实钥匙串用例使用 `com.nardo021.mote.test.<uuid>`，不读写生产 service。ACL 查询若被运行环境拒绝，对应用例会跳过，不能把跳过写成 ACL 已通过。在 Windows 上这些测试无法执行，不能把未运行当成已通过。
+真实钥匙串用例使用 `me.yanze.mote.test.<uuid>`，不读写生产 service。ACL 查询若被运行环境拒绝，对应用例会跳过，不能把跳过写成 ACL 已通过。在 Windows 上这些测试无法执行，不能把未运行当成已通过。
 
 ## 尚未实现
 

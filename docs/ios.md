@@ -30,7 +30,7 @@ JSON exactly: type = mote-cloud-pairing, version = 1, ticketId = lowercase UUID,
 
 The current Xcode target has `Mote/Mote.entitlements` with the native Sign in with Apple entitlement and both build configurations reference it. This prepares signing but does not establish that Apple's registered App ID or provisioning profile has this capability.
 
-1. In [Apple Developer Identifiers](https://developer.apple.com/account/resources/identifiers/list), register an explicit iOS App ID or confirm an existing one. Proposed permanent Bundle ID: `com.nardo021.mote.ios`; this is a proposal, not a registered identifier. Keep the Mac identity unchanged.
+1. In [Apple Developer Identifiers](https://developer.apple.com/account/resources/identifiers/list), register an explicit iOS App ID or confirm an existing one. Canonical Bundle ID selected by the owner: `me.yanze.mote.ios`; registration is not yet verified. Mac canonical ID is `me.yanze.mote` with legacy migration support.
 2. Enable Sign in with Apple and configure it as the primary App ID if this is a standalone new app. Do not create a web Services ID just for this native flow.
 3. In Xcode, select the MoteIOS target, Signing & Capabilities, select the paid Developer team, use the exact registered Bundle ID, and let automatic signing obtain a development profile. Confirm Sign in with Apple is enabled. Do not commit certificates, profiles, private keys or personal account credentials.
 4. Build and run on a trusted iPhone. Default HomeView is still fail-closed: the Apple login UI dependency is not composed with a real Cloud origin. The first signed build is a device/signing check only, not a successful login.

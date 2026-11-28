@@ -84,7 +84,7 @@ Mote for Mac 在首次启动时生成持久的 `device_id`，并在设置中显�
 
 Mac 主动发起出站连接 `wss://<配置的 Relay 主机>/v1/ws/device`。下面示意图里的 `relay.example.com` 只说明路径形状；Mac 没有这份默认主机名，没有 `MOTE_RELAY_URL` 或设置里的有效 URL 时保持未配置。Durable Object 用 WebSocket hibernation 保存这条连接。每台设备同时只有一条活动套接字；更新的已认证连接会取代旧连接。应用层「已连接」的含义是 `auth_result.status == "ok"`。没有额外的 `connected` 帧。
 
-Mac 侧只有 `RelayClient` 持有连接状态。`AgentCoordinator` 表达连接意愿，`AppState` 做界面投影。系统睡眠会停掉心跳和重连，不当成凭据失败；唤醒和网络恢复会在仍希望连接、凭据还在、且不是终止状态时立刻重连一次。`lock` 只锁屏幕，不拆连接。Bundle ID、钥匙串 service 和日志 subsystem 都是 `com.nardo021.mote`。旧的 `com.example.mote` 凭据和偏好会一次性迁过来，失败时不删掉唯一的旧凭据。`device_id` 仍是软件生成的 UUID，不绑定硬件序列号。
+Mac 侧只有 `RelayClient` 持有连接状态。`AgentCoordinator` 表达连接意愿，`AppState` 做界面投影。系统睡眠会停掉心跳和重连，不当成凭据失败；唤醒和网络恢复会在仍希望连接、凭据还在、且不是终止状态时立刻重连一次。`lock` 只锁屏幕，不拆连接。Bundle ID、钥匙串 service 和日志 subsystem 都是 `me.yanze.mote`。旧身份 `com.nardo021.mote`、`com.example.mote` 的凭据和偏好按优先级迁移，失败时不删掉唯一的旧凭据。`device_id` 仍是软件生成的 UUID，不绑定硬件序列号。
 
 ```text
 MoteRelay Durable Object

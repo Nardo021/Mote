@@ -2,9 +2,9 @@
 
 Mote 是一套动作允许列表封闭的远程动作系统。它不是远程 shell，也绝不能变成远程 shell。
 
-Mote for Mac 把 `device_connection` 凭据存放在钥匙串。当前 service 是 `com.nardo021.mote`，account 是 `device_connection`。项使用 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`，解密 ACL 只给创建它的应用，不向任意本地应用开放。Mote 可以写入、读取、轮换和删除自己的凭据。如果读到旧版本故意放宽的项，会在这次读取时删掉并按当前进程的默认 ACL 重写，明文不进日志。
+Mote for Mac 把 `device_connection` 凭据存放在钥匙串。当前 service 是 `me.yanze.mote`，account 是 `device_connection`。项使用 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`，解密 ACL 只给创建它的应用，不向任意本地应用开放。Mote 可以写入、读取、轮换和删除自己的凭据。如果读到旧版本故意放宽的项，会在这次读取时删掉并按当前进程的默认 ACL 重写，明文不进日志。
 
-Bundle ID 从占位符 `com.example.mote` 换成 `com.nardo021.mote` 时，读取顺序是：新 service，没有再读旧 service。旧项能读出来时，先用当前 ACL 写入新 service，读回一致后才删除旧项。新写入或读回失败则保留旧项，并继续使用读到的凭据。迁移不扫描无关钥匙串项，也不把凭据写进日志。`device_id` 从旧偏好域抄到新域（只补缺失键），避免换 Bundle ID 之后变成另一台设备。
+Bundle ID 迁移到 `me.yanze.mote`：Keychain 读取先查新 service，再按顺序查历史 `com.nardo021.mote` 和 `com.example.mote`。读取失败（例如 ACL 拒绝）不视作缺失。先写新项并读回一致才删除对应旧项；写入或校验失败保留旧项。显式清除凭据会清除这三个已知 service 下的同一个 account，防止旧凭据复活；不扫描无关项。偏好仅从最新存在的旧域一次性补缺，不混合多个域，保留 device_id；不删除旧偏好文件。真实新签名可能触发钥匙串授权提示，拒绝时需走已有的凭据恢复流程，不降低 ACL。
 
 仓库默认 Ad-hoc 签名，Team ID 不入库。Ad-hoc 构建的 cdhash 每次都会变，重新构建可能弹出钥匙串提示。稳定的 Development Team 或 Developer ID 让同一把钥匙串身份跨构建保持不变。不要为了消掉这个提示而恢复任意进程可读的 ACL。应用沙盒保持关闭：锁屏依赖私有 `SACLockScreenImmediate` 和 `CGEvent` 回退，登录项就是这个菜单栏应用。沙盒策略和凭据 ACL 是两件事。
 

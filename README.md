@@ -13,7 +13,7 @@ Apple Shortcut / Dashboard → Mote Relay → Mote Agent → Lock
 
 本仓库名为 `mote`。**Relay** 只是后端组件，不是产品名。
 
-文档示意图里的 `relay.example.com` 只说明 URL 形状。Mac 的 Bundle ID 是 `com.nardo021.mote`，没有编译进去的默认 Relay 主机名。生产 Relay 用 `MOTE_PUBLIC_URL`；Mac 用设置里的 Relay URL 或 `MOTE_RELAY_URL`，缺了就保持未配置。
+文档示意图里的 `relay.example.com` 只说明 URL 形状。Mac 的 Bundle ID 是 `me.yanze.mote`，没有编译进去的默认 Relay 主机名。生产 Relay 用 `MOTE_PUBLIC_URL`；Mac 用设置里的 Relay URL 或 `MOTE_RELAY_URL`，缺了就保持未配置。
 
 ## 架构
 
@@ -60,7 +60,7 @@ relay.example.com
 1. 点上面的按钮，登录自己的 Cloudflare 账号。
 2. 填写 `MOTE_ADMIN_PASSWORD`（至少 12 位）。用户名是 `admin`。Workers Builds 的构建命令用 `npm run ci`，部署命令用 `npx wrangler deploy`。`npm run ci` 失败时不会部署。
 3. 打开 `https://mote.<你的子域>.workers.dev`，用这个账号登录 Dashboard。
-4. 在自己的 Mac 上用 Xcode 打开 `macos/Mote.xcodeproj`。Bundle ID 保持 `com.nardo021.mote`。在本机选择 Development Team 后 Run 或 Archive。不要把 Team ID 或证书提交进仓库。仓库不提供现成签名包。
+4. 在自己的 Mac 上用 Xcode 打开 `macos/Mote.xcodeproj`。Bundle ID 保持 `me.yanze.mote`。在本机选择 Development Team 后 Run 或 Archive。不要把 Team ID 或证书提交进仓库。仓库不提供现成签名包。
 5. 打开 Mote，把 Relay URL 填成这个 `https://mote.<子域>.workers.dev`，点 **Pair**。
 6. 浏览器打开同一地址，Dashboard **Allow**。iPhone 快捷指令也指向该 HTTPS 基址。见 [docs/shortcuts.md](docs/shortcuts.md)。
 
@@ -70,7 +70,7 @@ relay.example.com
 
 ## 配置 Mac
 
-1. 用 Xcode 打开 `macos/Mote.xcodeproj`。Bundle ID 保持 `com.nardo021.mote`，只在本机选择 Development Team。
+1. 用 Xcode 打开 `macos/Mote.xcodeproj`。Bundle ID 保持 `me.yanze.mote`，只在本机选择 Development Team。
 2. Relay URL 填 Worker 的 HTTPS 基址，例如 `https://mote.<子域>.workers.dev`。
 3. 本地开发则填 `http://127.0.0.1:8787`。
 
