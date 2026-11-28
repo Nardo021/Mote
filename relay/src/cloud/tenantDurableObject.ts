@@ -3,7 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import { isUuid } from "../utils/ids.js";
 import type { CloudD1Database } from "./identityRepository.js";
-import { authorizeCloudDeviceAdmission } from "./tenantAdmission.js";
+import { authorizeCloudDeviceAdmission, authorizeNativeCloudDeviceAdmission } from "./tenantAdmission.js";
 import {
   CloudTenantRealtime,
   type CloudRealtimeSocket,
@@ -43,13 +43,13 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
   #realtime: CloudTenantRealtime | undefined;
   #queues = new WeakMap<WebSocket, Promise<void>>();
 
-  constructor(ctx: DurableObjectState, env: TenantEnv) {
+  constructor(ctx: DurableObjectState, env: TenantEnv, private readonly nativeBeta = false) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       const ownerId = await ctx.storage.get<string>(OWNER_KEY);
       if (ownerId && isUuid(ownerId) && env.CLOUD_DB) {
         this.#ownerId = ownerId;
-        this.#realtime = new CloudTenantRealtime(env.CLOUD_DB, ownerId);
+        this.#realtime = new CloudTenantRealtime(env.CLOUD_DB, ownerId, Date.now, this.nativeBeta);
         for (const socket of ctx.getWebSockets()) {
           this.#realtime.restore(asCloudSocket(socket));
         }
@@ -74,7 +74,7 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
       if (stored !== undefined && stored !== ownerId) return false;
       if (stored === undefined) await this.ctx.storage.put(OWNER_KEY, ownerId);
       this.#ownerId = ownerId;
-      this.#realtime = new CloudTenantRealtime(this.env.CLOUD_DB!, ownerId);
+      this.#realtime = new CloudTenantRealtime(this.env.CLOUD_DB!, ownerId, Date.now, this.nativeBeta);
       return true;
     });
   }
@@ -93,7 +93,9 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
       const deviceId = match[1];
       const authorization = request.headers.get("Authorization");
       const credential = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
-      const admission = await authorizeCloudDeviceAdmission(this.env.CLOUD_DB, deviceId, credential);
+      const admission = this.nativeBeta
+        ? await authorizeNativeCloudDeviceAdmission(this.env.CLOUD_DB,deviceId,credential,Date.now())
+        : await authorizeCloudDeviceAdmission(this.env.CLOUD_DB,deviceId,credential);
       if (!admission || admission.tenantAccountId !== owner ||
           !(await this.bindOwner(owner)) || !this.#realtime) {
         return reply(404, { error: "not_found" });
@@ -160,9 +162,16 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
   }
 
   override async alarm(): Promise<void> {
-    this.#realtime?.sweep(this.ctx.getWebSockets().map(asCloudSocket));
+    const sockets=this.ctx.getWebSockets().map(asCloudSocket);
+    this.#realtime?.sweep(sockets);
+    if (this.nativeBeta) await this.#realtime?.sweepNativeAdmission(sockets);
     if (this.ctx.getWebSockets().length > 0) {
       await this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
     }
   }
+}
+
+/** Candidate only. Not exported by the deployed Cloud Worker entrypoint. */
+export class NativeBetaCloudTenant extends MoteCloudTenant {
+  constructor(ctx: DurableObjectState, env: TenantEnv) { super(ctx,env,true); }
 }

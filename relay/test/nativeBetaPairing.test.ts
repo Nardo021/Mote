@@ -9,6 +9,8 @@ import { NativeBetaIdentityRepository } from "../src/cloud/nativeBetaIdentity.js
 import { NativeBetaPairingRepository } from "../src/cloud/nativeBetaPairing.js";
 import { PrivateBetaAdmissionRepository } from "../src/cloud/privateBetaAdmission.js";
 import { CloudPairingRepository } from "../src/cloud/pairingRepository.js";
+import { authorizeNativeCloudDeviceAdmission,authorizeNativeCloudCommandAdmission,nativeDeviceDigestMatches,cloudTenantObjectKey } from "../src/cloud/tenantAdmission.js";
+import { CloudTenantRealtime,type CloudRealtimeSocket,type CloudSocketAttachment } from "../src/cloud/realtimeCore.js";
 type V=string|number|null;
 class Statement implements CloudD1Statement {
   constructor(private raw:DatabaseSync,private sql:string,private args:V[]=[]){}
@@ -97,5 +99,85 @@ test("device uniqueness collision rolls back approval",async()=>{
     assert.equal(await pair.approve(t.ticketId,t.claimSecret,a.accessToken,t.verificationCode,now),false);
     assert.equal(await pair.poll(t.ticketId,poll,now),"pending");
     assert.equal(raw.prepare("SELECT count(*) AS n FROM cloud_devices").get()?.n,1);
+  }finally{raw.close()}
+});
+
+async function approved(pair:NativeBetaPairingRepository,access:string){
+  const s=await pair.issueStart(access,now);assert.ok(s);
+  const t=await pair.create(s.pairingStart,reg,now);assert.ok(t);
+  assert.equal(await pair.approve(t.ticketId,t.claimSecret,access,t.verificationCode,now),true);
+}
+class Socket implements CloudRealtimeSocket{
+  attachment:CloudSocketAttachment|null=null;
+  sent:string[]=[];closed:number[]=[];
+  send(data:string){this.sent.push(data)}
+  close(code?:number){this.closed.push(code??0)}
+  serializeAttachment(a:CloudSocketAttachment){this.attachment=a}
+  deserializeAttachment(){return this.attachment}
+}
+async function connect(hub:CloudTenantRealtime){
+  const socket=new Socket();hub.accept(socket,reg.deviceId,"d".repeat(43));
+  await hub.onMessage(socket,JSON.stringify({type:"auth",version:1,device_id:reg.deviceId,credential:"d".repeat(43),platform:"windows",actions:["lock"]}));
+  return socket;
+}
+test("native device and command admission require approved bound ticket, exact proof and tagged owner session",async()=>{
+  const {raw,db,a,b,pair,identity}=await setup();
+  try{
+    const oldId="55555555-5555-4555-8555-555555555555";
+    raw.prepare("INSERT INTO cloud_devices(id,owner_account_id,name,platform,credential_hash,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?)")
+      .run(oldId,a.accountId,"Legacy","windows",digest("x".repeat(43)),now,now);
+    assert.equal(await authorizeNativeCloudDeviceAdmission(db,oldId,"x".repeat(43),now),null);
+    assert.equal((await authorizeNativeCloudCommandAdmission(db,a.accessToken,oldId,"lock",now)).allowed,false);
+    await approved(pair,a.accessToken);
+    const adm=await authorizeNativeCloudDeviceAdmission(db,reg.deviceId,"d".repeat(43),now);assert.ok(adm);
+    assert.equal(cloudTenantObjectKey(adm),"mote-cloud-account:"+a.accountId);
+    assert.equal(await authorizeNativeCloudDeviceAdmission(db,reg.deviceId,"x".repeat(43),now),null);
+    assert.equal(await nativeDeviceDigestMatches(db,reg.deviceId,b.accountId,reg.deviceCredentialHash,now),false);
+    assert.equal((await authorizeNativeCloudCommandAdmission(db,b.accessToken,reg.deviceId,"lock",now)).allowed,false);
+    const legacy=await new CloudIdentityRepository(db).issueSession(a.accountId,now);
+    assert.equal((await authorizeNativeCloudCommandAdmission(db,legacy.accessToken,reg.deviceId,"lock",now)).allowed,false);
+    assert.equal((await authorizeNativeCloudCommandAdmission(db,a.accessToken,reg.deviceId,"unlock",now)).allowed,false);
+    assert.equal((await authorizeNativeCloudCommandAdmission(db,a.accessToken,reg.deviceId,"lock",now,digest("wrong"))).allowed,false);
+    assert.equal((await authorizeNativeCloudCommandAdmission(db,a.accessToken,reg.deviceId,"lock",now,reg.deviceCredentialHash)).allowed,true);
+    assert.equal(await identity.revokeAccessSession(a.accessToken,now+1),true);
+    assert.ok(await authorizeNativeCloudDeviceAdmission(db,reg.deviceId,"d".repeat(43),now+1));
+    assert.equal((await authorizeNativeCloudCommandAdmission(db,a.accessToken,reg.deviceId,"lock",now+1)).allowed,false);
+  }finally{raw.close()}
+});
+test("native realtime denies expired and revoked membership, including restored idle sockets",async()=>{
+  const {raw,db,a,pair,beta}=await setup();
+  let clock=now;
+  try{
+    await approved(pair,a.accessToken);
+    const hub=new CloudTenantRealtime(db,a.accountId,()=>clock,true);
+    const ws=await connect(hub);assert.equal(JSON.parse(ws.sent[0]??"{}").status,"ok");
+    const legacyHub=new CloudTenantRealtime(db,a.accountId,()=>clock);
+    const legacy=await connect(legacyHub);
+    hub.restore(legacy);assert.equal(legacy.closed.at(-1),4401);
+    const restored=new CloudTenantRealtime(db,a.accountId,()=>clock,true);restored.restore(ws);
+    const pending=restored.command(a.accessToken,reg.deviceId,"lock");
+    for(let i=0;i<20&&!ws.sent.some(x=>JSON.parse(x).type==="command");i++)await new Promise<void>(r=>setImmediate(r));
+    const cmd=ws.sent.map(x=>JSON.parse(x)).find(x=>x.type==="command");assert.ok(cmd);
+    await restored.onMessage(ws,JSON.stringify({type:"command_result",version:1,command_id:cmd.id,status:"completed",completed_at:now+1}));
+    assert.equal((await pending).status,"completed");
+    clock=now+2;assert.equal(await beta.revokeMember("a",clock),true);
+    assert.equal(await authorizeNativeCloudDeviceAdmission(db,reg.deviceId,"d".repeat(43),clock),null);
+    const sent=ws.sent.length;
+    assert.equal((await restored.command(a.accessToken,reg.deviceId,"lock")).httpStatus,401);
+    await restored.sweepNativeAdmission([ws]);assert.equal(ws.closed.at(-1),4401);
+    assert.equal(ws.sent.length,sent);
+  }finally{raw.close()}
+});
+test("native device admission denies membership expiry and revoked device",async()=>{
+  const {raw,db,a,pair}=await setup();
+  try{
+    await approved(pair,a.accessToken);
+    assert.equal(await nativeDeviceDigestMatches(db,reg.deviceId,a.accountId,reg.deviceCredentialHash,now+900_000),false);
+    const hub=new CloudTenantRealtime(db,a.accountId,()=>now,true);
+    const socket=await connect(hub);
+    raw.prepare("UPDATE cloud_devices SET status='revoked' WHERE id=?").run(reg.deviceId);
+    await hub.onMessage(socket,JSON.stringify({type:"heartbeat",version:1,device_id:reg.deviceId,sent_at:now}));
+    assert.equal(socket.closed.at(-1),4401);
+    assert.equal(await authorizeNativeCloudDeviceAdmission(db,reg.deviceId,"d".repeat(43),now),null);
   }finally{raw.close()}
 });
