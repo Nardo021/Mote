@@ -30,3 +30,7 @@ Read-only account review: Zero Trust organization exists; no matching Mote Acces
 ## Known limits
 
 Unit tests use signed synthetic JWT and mock service binding (not real Access, WARP or 101); no gateway bundle or live verification yet. WARP may require additional enrollment/client configuration and exact current claim shape must be validated. No user enrollment, DNS, policy, secrets or deployment performed.
+
+## CI #86 and local service binding acceptance
+
+CI #86: 8/10 jobs passed; Relay and Worker typecheck both failed because generated Workers TextDecoder options require ignoreBOM. Match the existing strict UTF-8 decoder contract. Gateway dry-run and previous Windows E2E passed. New isolated CI-only multi-Worker local harness uses Wrangler's service binding to the real Cloud Worker, a separately scoped test entrypoint that maps loopback to the synthetic canonical HTTPS origin and supplies an ephemeral RSA public JWKS, and real signed JWTs. It verifies missing/wrong audience/expired assertion and route denial, spoofed gate/internal headers, legitimate access, actual 101 upgrade, D1 tenant admission, device auth/heartbeat, command/result, account isolation and offline denial. No external key fetch, real Access, WARP, real TLS at gateway, native Apple login or remote mutation. Only emit CLOUD_GATEWAY_SERVICE_BINDING_PASS after the tests run successfully. The CI fixture must never be deployed or included in a production config. Current CI pending.

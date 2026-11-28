@@ -1,0 +1,23 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "mote-gateway-local-ci",
+  "main": "fixtures/gateway-local.ts",
+  "compatibility_date": "2026-09-28",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "workers_dev": false,
+  "preview_urls": false,
+  "vars": {
+    "MOTE_GATEWAY_ENABLED": "true",
+    "MOTE_GATEWAY_HOST": "mote-gateway-local.example.test",
+    "MOTE_ACCESS_ISSUER": "https://mote-local-ci.cloudflareaccess.com",
+    "MOTE_ACCESS_AUD": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "services": [
+    {
+      "binding": "MOTE_CLOUD",
+      "service": "mote-cloud-local-ci"
+    }
+  ]
+}

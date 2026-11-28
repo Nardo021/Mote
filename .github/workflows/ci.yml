@@ -244,6 +244,9 @@ jobs:
       - name: Verify local Cloud D1 and Durable Object WebSocket lock flow
         timeout-minutes: 8
         run: node cloud/scripts/test-local-realtime.mjs
+      - name: Verify private gateway actual service binding and WebSocket upgrade
+        timeout-minutes: 8
+        run: node cloud/scripts/test-local-realtime.mjs --gateway
 
   ios:
     name: iOS / native bootstrap

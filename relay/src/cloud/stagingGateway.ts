@@ -20,7 +20,7 @@ function object(x: unknown): x is RecordValue {
 }
 function json(s: string): unknown {
   if (!TOKEN.test(s)) throw new Error("bad encoding");
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(s, "base64url"))) as unknown;
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(Buffer.from(s, "base64url"))) as unknown;
 }
 function reply(status: number): Response {
   return new Response(JSON.stringify({ error: status === 503 ? "staging_unavailable" : status === 404 ? "not_found" : "access_denied" }), {
@@ -33,7 +33,7 @@ async function boundedKeys(issuer: string, fetcher: typeof fetch): Promise<unkno
   });
   if (!r.ok || !r.body) throw new Error("keys unavailable");
   const reader = r.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
   let bytes = 0, payload = "";
   try {
     for (;;) {
