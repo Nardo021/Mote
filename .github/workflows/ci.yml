@@ -240,6 +240,26 @@ jobs:
         timeout-minutes: 8
         run: node cloud/scripts/test-local-realtime.mjs
 
+  ios:
+    name: iOS / native bootstrap
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_26.1.1.app/Contents/Developer
+          xcodebuild -version
+      - name: Test Cloud API contract
+        run: swift test --package-path ios
+      - name: Build native iOS simulator app (Debug and Release)
+        run: |
+          set -euo pipefail
+          for configuration in Debug Release; do
+            xcodebuild build -project ios/Mote.xcodeproj -scheme MoteIOS -configuration "$configuration" -destination 'generic/platform=iOS Simulator' -derivedDataPath "${RUNNER_TEMP}/MoteIOS-$configuration" CODE_SIGNING_ALLOWED=NO
+          done
+
   consistency:
     name: Repository consistency
     runs-on: ubuntu-latest
