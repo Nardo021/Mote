@@ -1,5 +1,6 @@
 import SwiftUI
 import VisionKit
+import AuthenticationServices
 
 @main
 struct MoteApp: App {
@@ -64,6 +65,10 @@ final class MoteModel: ObservableObject {
 }
 
 struct HomeView: View {
+    // Production composition deliberately remains unconfigured until the
+    // real App ID and an approved trusted service origin are available.
+    private let cloudLogin: CloudAppleLogin?
+    init(cloudLogin: CloudAppleLogin? = nil) { self.cloudLogin = cloudLogin }
     @StateObject private var model = MoteModel()
     @State private var showPairing = false
     @State private var showSettings = false
@@ -97,6 +102,8 @@ struct HomeView: View {
                             Button { showPairing = true } label: { Label("Add computer", systemImage: "plus") }
                         }
                     }
+                } else if let cloudLogin {
+                    CloudAppleSignInView(login: cloudLogin)
                 } else {
                     VStack(spacing: 16) {
                         Image(systemName: "lock.laptopcomputer").font(.system(size: 42, weight: .light))
@@ -154,6 +161,127 @@ struct HomeView: View {
                 get: { model.message != nil }, set: { if !$0 { model.message = nil } }
             )) { Button("OK") { model.message = nil } } message: { Text(model.message ?? "") }
         }.tint(Color(red: 0.31, green: 0.486, blue: 1))
+    }
+}
+
+/// AuthenticationServices adapter for an explicitly injected Cloud login.
+/// No origin, gate, Apple token or fake authenticated identity is hardcoded.
+/// Default HomeView() never constructs this flow.
+@MainActor
+struct CloudAppleSignInView: View {
+    let login: CloudAppleLogin
+    @State private var intent: AppleLoginIntent?
+    @State private var busy = false
+    @State private var restored = false
+    @State private var signedIn = false
+    @State private var message: String?
+
+    var body: some View {
+        VStack(spacing: 16) {
+            if signedIn || restored {
+                Label(signedIn ? "Signed in" : "Local session restored", systemImage: "person.crop.circle")
+                    .font(.title2.weight(.semibold))
+                Text("Device management requires the next Cloud integration step.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("Sign out", role: .destructive) { Task { await signOut() } }
+                    .disabled(busy)
+            } else {
+                Text("Connect your account").font(.title2.weight(.semibold))
+                if let current = intent {
+                    SignInWithAppleButton(.continue) { request in
+                        request.requestedScopes = []
+                        request.nonce = current.nonce
+                        request.state = current.state
+                    } onCompletion: { result in
+                        Task { await complete(current, result) }
+                    }
+                    .frame(height: 48)
+                    .disabled(busy)
+                    Button("Request a new challenge") {
+                        login.cancel(current.id)
+                        intent = nil
+                        Task { await prepare() }
+                    }.disabled(busy)
+                } else if !busy {
+                    Button("Prepare sign-in") { Task { await prepare() } }
+                        .buttonStyle(.borderedProminent)
+                    Button("Retry session restore") { Task { await restore() } }
+                    if login.accountId != nil {
+                        Button("Clear local session", role: .destructive) { Task { await signOut() } }
+                    }
+                }
+            }
+            if busy { ProgressView().accessibilityLabel("Authenticating") }
+            if let message {
+                Text(message).font(.footnote).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .padding(32)
+        .frame(maxWidth: 420)
+        .task { await restore() }
+    }
+
+    private func restore() async {
+        guard !busy, intent == nil, !signedIn, !restored else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            restored = try await login.restore()
+            message = nil
+        } catch { message = "Could not restore the saved session. Retry or sign out." }
+    }
+
+    private func prepare() async {
+        guard !busy, intent == nil, !signedIn, !restored else { return }
+        busy = true
+        defer { busy = false }
+        do { intent = try await login.prepare(); message = nil }
+        catch { message = "Unable to prepare sign-in. Try again." }
+    }
+
+    private func complete(_ current: AppleLoginIntent, _ result: Result<ASAuthorization, Error>) async {
+        guard !busy, intent?.id == current.id else { return }
+        intent = nil
+        busy = true
+        defer { busy = false }
+        switch result {
+        case .success(let authorization):
+            guard let credential = authorization.credential as? ASAuthorizationAppleIDCredential else {
+                login.cancel(current.id)
+                message = "Apple did not return an identity credential."
+                return
+            }
+            do {
+                try await login.complete(attemptId: current.id, returnedState: credential.state,
+                                         identityToken: credential.identityToken)
+                signedIn = true
+                message = nil
+            } catch {
+                message = "Sign-in was not completed. Request a fresh challenge."
+            }
+        case .failure:
+            login.cancel(current.id)
+            message = "Sign-in was cancelled or could not complete."
+        }
+    }
+
+    private func signOut() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let outcome = try await login.signOut()
+            signedIn = false
+            restored = false
+            message = outcome == .localOnly
+                ? "Local session removed. Server revocation could not be confirmed."
+                : "Signed out."
+        } catch {
+            signedIn = false
+            restored = false
+            message = "Credential removal could not be confirmed. Retry before continuing."
+        }
     }
 }
 
