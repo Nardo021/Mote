@@ -41,6 +41,7 @@
  00000000000000000000000F = {isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-O"; }; };
  000000000000000000000011 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {
     CODE_SIGN_STYLE = Automatic;
+    CODE_SIGN_ENTITLEMENTS = Mote/Mote.entitlements;
     GENERATE_INFOPLIST_FILE = YES;
     INFOPLIST_KEY_CFBundleDisplayName = Mote;
     INFOPLIST_KEY_NSCameraUsageDescription = "Scan a Mote computer pairing code.";
@@ -56,6 +57,7 @@
  }; };
  000000000000000000000012 = {isa = XCBuildConfiguration; name = Release; buildSettings = {
     CODE_SIGN_STYLE = Automatic;
+    CODE_SIGN_ENTITLEMENTS = Mote/Mote.entitlements;
     GENERATE_INFOPLIST_FILE = YES;
     INFOPLIST_KEY_CFBundleDisplayName = Mote;
     INFOPLIST_KEY_NSCameraUsageDescription = "Scan a Mote computer pairing code.";
