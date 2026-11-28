@@ -13,7 +13,7 @@
   },
   "vars": {
     "MOTE_CLOUD_STAGING_ENABLED": "false",
-    "APPLE_CLIENT_ID": "REPLACE_WITH_REAL_IOS_BUNDLE_ID"
+    "APPLE_CLIENT_ID": "me.yanze.mote.ios"
   },
   "d1_databases": [
     {
