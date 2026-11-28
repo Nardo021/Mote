@@ -57,6 +57,8 @@ function templateCheck() {
   assert.equal(ciCfg.compatibility_date, cfg.compatibility_date,
     "Staging and locally tested Cloud compatibility dates must match");
   assert.equal(cfg.workers_dev, false, "Staging MUST NOT be routable by default");
+  assert.equal(cfg.preview_urls, false, "Staging MUST NOT expose Version URLs");
+  assert.equal(ciCfg.preview_urls, false, "CI must explicitly disable Version URLs");
   assert.ok(!cfg.routes && !cfg.route && !cfg.triggers, "No public routes or schedules");
   assert.equal(cfg.vars?.MOTE_CLOUD_STAGING_ENABLED, "false", "Staging must default OFF");
   assert.equal(cfg.vars?.APPLE_CLIENT_ID, "REPLACE_WITH_REAL_IOS_BUNDLE_ID");
