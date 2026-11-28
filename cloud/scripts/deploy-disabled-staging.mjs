@@ -121,9 +121,12 @@ async function main() {
   assert.equal(binding("MOTE_CLOUD_STAGING_ENABLED")?.text, "false");
   assert.equal(binding("APPLE_CLIENT_ID")?.text, audience);
   assert.equal(binding("CLOUD_DB")?.type, "d1");
-  assert.equal(binding("CLOUD_DB")?.id, databaseId);
+  assert.equal(binding("CLOUD_DB")?.database_id ?? binding("CLOUD_DB")?.id, databaseId);
+  if (binding("CLOUD_DB")?.id !== undefined) assert.equal(binding("CLOUD_DB").id, databaseId);
   assert.equal(binding("CLOUD_TENANTS")?.type, "durable_object_namespace");
   assert.equal(binding("CLOUD_TENANTS")?.class_name, "MoteCloudTenant");
+  assert.ok(!binding("CLOUD_TENANTS").script_name || binding("CLOUD_TENANTS").script_name === name,
+    "Unexpected external Durable Object script");
   assert.ok(!binding("MOTE_CLOUD_STAGING_GATE") && !binding("MOTE_CLOUD_INTERNAL_SECRET"),
     "Unexpected operator secret bindings");
   assert.ok(!(await cf("/workers/domains?service=" + name)).length, "Unexpected custom domain");
