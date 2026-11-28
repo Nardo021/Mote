@@ -255,6 +255,9 @@ jobs:
       - name: Verify private gateway actual service binding and WebSocket upgrade
         timeout-minutes: 8
         run: node cloud/scripts/test-local-realtime.mjs --gateway
+      - name: Verify native beta real local D1 quota and WebSocket flow
+        timeout-minutes: 8
+        run: node cloud/scripts/test-native-beta-local.mjs
 
   ios:
     name: iOS / native bootstrap

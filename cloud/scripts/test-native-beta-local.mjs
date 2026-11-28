@@ -1,0 +1,221 @@
+#!/usr/bin/env node
+/** Isolated CI only: real workerd/D1/DO/service binding, synthetic Apple signatures.
+ * Never touches remote D1 or performs physical OS locking. */
+import assert from "node:assert/strict";
+import {createHash,randomBytes,randomUUID,generateKeyPairSync,sign} from "node:crypto";
+import {spawn,spawnSync} from "node:child_process";
+import {mkdtempSync,rmSync,writeFileSync,unlinkSync,existsSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {resolve,dirname,join} from "node:path";
+import {fileURLToPath} from "node:url";
+import http from "node:http";
+import {once} from "node:events";
+if(process.env.CI!=="true"||process.argv.length!==2)throw new Error("Isolated CI only");
+const root=resolve(dirname(fileURLToPath(import.meta.url)),"..","..");
+const wrangler=join(root,"node_modules/wrangler/bin/wrangler.js");
+const backend="cloud/wrangler.native.integration.ci.jsonc";
+const gateway="cloud/wrangler.native-gateway.integration.ci.jsonc";
+const vars=join(root,"cloud/.dev.vars");
+const port=8796,base="http://127.0.0.1:"+port;
+const state=mkdtempSync(join(tmpdir(),"mote-native-ci-"));
+const gate=randomBytes(32).toString("base64url"),internal=randomBytes(32).toString("base64url"),quotaKey=randomBytes(32).toString("base64url");
+const inviteA=randomBytes(32).toString("base64url"),inviteB=randomBytes(32).toString("base64url");
+const hash=s=>createHash("sha256").update(s).digest("hex");
+const pair=generateKeyPairSync("rsa",{modulusLength:2048});
+const keys=Buffer.from(JSON.stringify({keys:[{...pair.publicKey.export({format:"jwk"}),kid:"native-ci",alg:"RS256",use:"sig"}]})).toString("base64url");
+const env={...process.env,CLOUDFLARE_API_TOKEN:"",CLOUDFLARE_ACCOUNT_ID:"",WRANGLER_SEND_METRICS:"false",CI:"true"};
+let createdVars=false,worker;
+const sockets=new Set();
+function cli(args){
+  const r=spawnSync(process.execPath,[wrangler,...args],{cwd:root,env,encoding:"utf8",maxBuffer:8_000_000,timeout:60_000});
+  if(r.status!==0)throw new Error("Local Wrangler failed: "+args.slice(0,3).join(" "));
+}
+function appleToken(nonce,subject){
+  const now=Math.floor(Date.now()/1000);
+  const h=Buffer.from(JSON.stringify({alg:"RS256",kid:"native-ci",typ:"JWT"})).toString("base64url");
+  const b=Buffer.from(JSON.stringify({iss:"https://appleid.apple.com",aud:"com.nardo021.mote.localci",sub:subject,nonce,iat:now-1,exp:now+300})).toString("base64url");
+  return h+"."+b+"."+sign("RSA-SHA256",Buffer.from(h+"."+b),pair.privateKey).toString("base64url");
+}
+function wsFrame(value, opcode = 1) {
+  const payload = Buffer.from(opcode === 1 ? JSON.stringify(value) : "");
+  assert.ok(payload.length < 65536);
+  const size = payload.length < 126 ? 2 : 4;
+  const header = Buffer.alloc(size);
+  header[0] = 0x80 | opcode;
+  header[1] = 0x80 | (size === 2 ? payload.length : 126);
+  if (size === 4) header.writeUInt16BE(payload.length, 2);
+  const mask = randomBytes(4);
+  const masked = Buffer.from(payload);
+  for (let i = 0; i < payload.length; i++) masked[i] ^= mask[i % 4];
+  return Buffer.concat([header, mask, masked]);
+}
+class NativeWs {
+  constructor(socket, head) {
+    this.socket = socket;
+    this.pending = [];
+    this.waiters = [];
+    this.buffer = Buffer.alloc(0);
+    this.closed = false;
+    socket.on("data", data => this.receive(data));
+    socket.on("close", () => {
+      this.closed = true;
+      for (const waiter of this.waiters) {clearTimeout(waiter.timeout); waiter.reject(new Error("WS closed")); }
+      this.waiters = [];
+    });
+    socket.on("error", () => { this.closed = true; });
+    if (head?.length) this.receive(head);
+  }
+  receive(chunk) {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    while (this.buffer.length >= 2) {
+      const opcode = this.buffer[0] & 0x0f;
+      const hasMask = (this.buffer[1] & 0x80) !== 0;
+      let length = this.buffer[1] & 0x7f;
+      let pos = 2;
+      if (length === 126) {
+        if (this.buffer.length < 4) return;
+        length = this.buffer.readUInt16BE(2); pos = 4;
+      } else if (length === 127) {
+        if (this.buffer.length < 10) return;
+        const big = this.buffer.readBigUInt64BE(2);
+        assert.ok(big < 1_000_000n);
+        length = Number(big); pos = 10;
+      }
+      if (hasMask) pos += 4;
+      if (this.buffer.length < pos + length) return;
+      let payload = this.buffer.subarray(pos, pos + length);
+      if (hasMask) {
+        const key = this.buffer.subarray(pos - 4, pos);
+        payload = Buffer.from(payload);
+        for (let i = 0; i < length; i++) payload[i] ^= key[i % 4];
+      }
+      this.buffer = this.buffer.subarray(pos + length);
+      if (opcode === 8) { this.closed = true; this.socket.destroy(); return; }
+      if (opcode === 9) { this.socket.write(wsFrame({}, 10)); continue; }
+      if (opcode !== 1) continue;
+      let msg;
+      try { msg = JSON.parse(payload.toString("utf8")); }
+      catch { continue; }
+      const idx = this.waiters.findIndex(w => w.predicate(msg));
+      if (idx >= 0) {
+        const [w] = this.waiters.splice(idx, 1);
+        clearTimeout(w.timeout); w.resolve(msg);
+      } else this.pending.push(msg);
+    }
+  }
+  send(msg) { this.socket.write(wsFrame(msg)); }
+  waitFor(predicate, timeoutMs = 8_000) {
+    const found = this.pending.findIndex(predicate);
+    if (found >= 0) return Promise.resolve(this.pending.splice(found, 1)[0]);
+    return new Promise((resolve, reject) => {
+      const waiter = { predicate, resolve, reject, timeout: undefined };
+      waiter.timeout = setTimeout(() => {
+        this.waiters = this.waiters.filter(w => w !== waiter);
+        reject(new Error("Expected WebSocket frame missing"));
+      }, timeoutMs);
+      this.waiters.push(waiter);
+    });
+  }
+  close() { if (!this.closed) {this.socket.write(wsFrame({}, 8)); this.socket.end();} }
+}
+
+function connect(id,credential){
+  return new Promise((resolve,reject)=>{
+    const r=http.request({host:"127.0.0.1",port,path:"/cloud/v1/ws/device/"+id,headers:{
+      Connection:"Upgrade",Upgrade:"websocket","Sec-WebSocket-Version":"13","Sec-WebSocket-Key":randomBytes(16).toString("base64"),
+      ...(credential?{Authorization:"Bearer "+credential}:{}),"X-Mote-Cloud-Owner":"spoofed","X-Mote-Cloud-Internal":"spoofed","X-Mote-Staging-Gate":"spoofed"}});
+    r.setTimeout(10000,()=>r.destroy(new Error("Upgrade timeout")));
+    r.once("upgrade",(response,socket,head)=>{
+      if(response.statusCode!==101){socket.destroy();reject(new Error("Not upgraded"));return;}
+      sockets.add(socket);socket.once("close",()=>sockets.delete(socket));resolve(new NativeWs(socket,head));
+    });
+    r.once("response",res=>{res.resume();reject(new Error("WebSocket HTTP "+res.statusCode));});
+    r.once("error",reject);r.end();
+  });
+}
+async function call(path,{method="GET",token,body}={}){
+  const r=await fetch(base+path,{method,headers:{
+    ...(token?{Authorization:"Bearer "+token}:{}),...(body!==undefined?{"Content-Type":"application/json"}:{}),
+    "X-Mote-Staging-Gate":"spoofed","X-Forwarded-For":"198.51.100.1",
+  },...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.timeout(15000)});
+  const text=await r.text();
+  return {status:r.status,body:text?JSON.parse(text):null,retry:r.headers.get("Retry-After")};
+}
+async function startWorker(){
+  worker=spawn(process.execPath,[wrangler,"dev","--config",gateway,"--config",backend,"--local","--ip","127.0.0.1","--port",String(port),"--persist-to",state],{cwd:root,env,stdio:["ignore","pipe","pipe"]});
+  // Drain output but never print generated tokens or fixture SQL.
+  worker.stdout.resume();worker.stderr.resume();
+  for(let i=0;i<75;i++){
+    if(worker.exitCode!==null)throw Error("Local native runtime exited");
+    try{if((await call("/cloud/v1/health")).status===200)return;}catch{}
+    await new Promise(r=>setTimeout(r,400));
+  }
+  throw Error("Local native runtime not ready");
+}
+async function login(subject,invitation,expected=200){
+  const c=await call("/cloud/v1/auth/challenge",{method:"POST"});assert.equal(c.status,201);
+  const r=await call("/cloud/v1/auth/apple",{method:"POST",body:{challengeId:c.body.challengeId,
+    identityToken:appleToken(c.body.nonce,subject),...(invitation?{invitation}:{})}});
+  assert.equal(r.status,expected);return r.body;
+}
+async function main(){
+  if(existsSync(vars))throw Error("Refuse existing .dev.vars");
+  writeFileSync(vars,`MOTE_CLOUD_STAGING_GATE="${gate}"\nMOTE_CLOUD_INTERNAL_SECRET="${internal}"\nMOTE_NATIVE_QUOTA_KEY="${quotaKey}"\nMOTE_TEST_APPLE_JWKS="${keys}"\n`,{flag:"wx",mode:0o600});
+  createdVars=true;
+  cli(["d1","migrations","apply","CLOUD_DB","--local","--config",backend,"--persist-to",state]);
+  cli(["d1","execute","CLOUD_DB","--local","--config",backend,"--persist-to",state,"--file","cloud/pending-migrations/0004_native_beta_admission.sql"]);
+  const now=Date.now(),seed=join(state,"seed.sql");
+  writeFileSync(seed,`INSERT INTO cloud_beta_invitations(invitation_hash,created_at_ms,expires_at_ms,membership_expires_at_ms) VALUES ('${hash(inviteA)}',${now-1000},${now+600000},${now+3600000}),('${hash(inviteB)}',${now-1000},${now+600000},${now+3600000});`,{mode:0o600});
+  cli(["d1","execute","CLOUD_DB","--local","--config",backend,"--persist-to",state,"--file",seed]);
+  await startWorker();
+  await login("native-uninvited",undefined,403);
+  const a=await login("native-ci-a",inviteA),b=await login("native-ci-b",inviteB);
+  await login("native-replay",inviteA,403);
+  assert.equal((await call("/cloud/v1/me",{token:a.accessToken})).body.accountId,a.accountId);
+  assert.equal((await call("/cloud/v1/me")).status,401);
+  const id=randomUUID(),deviceSecret=randomBytes(32).toString("base64url"),pollSecret=randomBytes(32).toString("base64url");
+  const start=await call("/cloud/v1/pairings/start",{method:"POST",token:a.accessToken});assert.equal(start.status,201);
+  const registration={deviceId:id,deviceName:"Synthetic PC",platform:"windows",deviceCredentialHash:hash(deviceSecret),pollSecretHash:hash(pollSecret),pairingStart:start.body.pairingStart};
+  const ticket=await call("/cloud/v1/pairings",{method:"POST",body:registration});assert.equal(ticket.status,201);
+  assert.equal((await call("/cloud/v1/pairings",{method:"POST",body:registration})).status,409);
+  const path="/cloud/v1/pairings/"+ticket.body.ticketId;
+  const claim={claimSecret:ticket.body.claimSecret,confirmedCode:ticket.body.verificationCode};
+  assert.equal((await call(path+"/preview",{method:"POST",token:b.accessToken,body:claim})).status,404);
+  assert.equal((await call(path+"/approve",{method:"POST",token:a.accessToken,body:claim})).status,200);
+  assert.equal((await call(path+"/status",{method:"POST",body:{pollSecret}})).body.status,"approved");
+  assert.deepEqual((await call("/cloud/v1/devices",{token:a.accessToken})).body.devices.map(x=>x.id),[id]);
+  assert.deepEqual((await call("/cloud/v1/devices",{token:b.accessToken})).body.devices,[]);
+  const cmd=(token,action="lock")=>call("/cloud/v1/devices/"+id+"/commands",{method:"POST",token,body:{action}});
+  assert.equal((await cmd(a.accessToken)).status,409);
+  assert.equal((await cmd(b.accessToken)).status,404);
+  assert.equal((await cmd(a.accessToken,"unlock")).status,422);
+  await assert.rejects(connect(id),/WebSocket HTTP 401/);
+  await assert.rejects(connect(id,randomBytes(32).toString("base64url")),/WebSocket HTTP 404/);
+  const device=await connect(id,deviceSecret);
+  device.send({type:"auth",version:1,device_id:id,credential:deviceSecret,platform:"windows",actions:["lock"]});
+  assert.equal((await device.waitFor(x=>x.type==="auth_result")).status,"ok");
+  const pending=cmd(a.accessToken);
+  const frame=await device.waitFor(x=>x.type==="command");
+  assert.equal(frame.action,"lock");assert.equal(frame.device_id,id);
+  device.send({type:"command_result",version:1,command_id:frame.id,status:"completed",completed_at:Date.now()});
+  const completed=await pending;assert.equal(completed.status,200);assert.equal(completed.body.status,"completed");
+  assert.equal((await call("/cloud/v1/devices/"+id+"/revoke",{method:"POST",token:a.accessToken})).status,204);
+  await assert.rejects(connect(id,deviceSecret),/WebSocket HTTP 404/);
+  device.close();
+  console.log("NATIVE_BETA_LOCAL_FLOW_PASS: synthetic Apple signature, real D1 admission/pairing, owner isolation, service binding 101, lock result, revoke admission");
+  // One synthetic source, concurrent real DO requests. Align to next minute if
+  // close to rollover so the fixed window assertion is meaningful.
+  const remain=60000-Date.now()%60000;
+  if(remain<15000)await new Promise(r=>setTimeout(r,remain+200));
+  const outcomes=await Promise.all(Array.from({length:70},()=>call("/cloud/v1/health")));
+  assert.ok(outcomes.some(x=>x.status===429),"Source limit must deny");
+  assert.ok(outcomes.filter(x=>x.status===200).length<=60,"Source limit must cap success");
+  assert.ok(outcomes.every(x=>x.status===200||(x.status===429&&Number(x.retry)>0)));
+  console.log("NATIVE_BETA_LOCAL_QUOTA_PASS: shared SQLite DO, concurrent source cap and Retry-After");
+}
+try{await main();}finally{
+  for(const socket of sockets)socket.destroy();
+  if(worker&&worker.exitCode===null){worker.kill();await Promise.race([once(worker,"exit"),new Promise(r=>setTimeout(r,3000))]);}
+  if(createdVars)unlinkSync(vars);
+  rmSync(state,{recursive:true,force:true,maxRetries:5,retryDelay:200});
+}
