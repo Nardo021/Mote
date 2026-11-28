@@ -105,7 +105,10 @@ export async function boundedNativeBetaBody(request: Request, maxBytes = NATIVE_
     return null;
   }
   const type = request.headers.get("Content-Type")?.toLowerCase();
-  if (!type || !/^application\/json(?:\s*;\s*charset=utf-8)?$/.test(type)) throw new NativeBetaRequestError(415);
+  const jsonType = type !== undefined && /^application\/json(?:\s*;\s*charset=utf-8)?$/.test(type);
+  // workerd may represent a bodyless POST as an empty stream. Never trust
+  // Content-Length: 0 alone; establish actual EOF under the same byte/deadline bounds.
+  if (!jsonType && length !== null && Number(length)>0) throw new NativeBetaRequestError(415);
   const reader = request.body.getReader();
   const buffer = new Uint8Array(maxBytes);
   let total=0, timer: ReturnType<typeof setTimeout> | undefined;
@@ -115,10 +118,11 @@ export async function boundedNativeBetaBody(request: Request, maxBytes = NATIVE_
       const {done,value}=await Promise.race([reader.read(),timeout]);
       if (done) break;
       if (value.byteLength>maxBytes-total) throw new NativeBetaRequestError(413);
+      if (value.byteLength>0 && !jsonType) throw new NativeBetaRequestError(415);
       buffer.set(value,total); total+=value.byteLength;
     }
     if (length!==null && Number(length)!==total) throw new NativeBetaRequestError(400);
-    return buffer.buffer.slice(0,total);
+    return total===0 ? null : buffer.buffer.slice(0,total);
   } catch(error) {
     void reader.cancel().catch(()=>{});
     throw error instanceof NativeBetaRequestError ? error : new NativeBetaRequestError(400);

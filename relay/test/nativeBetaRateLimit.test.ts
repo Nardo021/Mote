@@ -88,3 +88,27 @@ test("bounded body stops a stalled stream at its deadline",async()=>{
   const request=new Request("https://example.test",{method:"POST",headers:{"Content-Type":"application/json"},body:stream,duplex:"half"} as RequestInit & {duplex:"half"});
   await assert.rejects(boundedNativeBetaBody(request,128,10),(e:unknown)=>e instanceof NativeBetaRequestError&&e.status===408);
 });
+
+test("workerd-style empty POST stream does not require JSON media type or trust declared zero",async()=>{
+  const streamRequest=(chunks:Uint8Array[],headers:Record<string,string>={})=>new Request("https://example.test",{
+    method:"POST",headers,body:new ReadableStream<Uint8Array>({start(controller){
+      for(const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    }}),duplex:"half",
+  } as RequestInit & {duplex:"half"});
+  for(const headers of [{},{"Content-Length":"0"},{"Content-Type":"application/json"},{"Content-Type":"text/plain"}]){
+    assert.equal(await boundedNativeBetaBody(streamRequest([],headers)),null);
+    assert.equal(await boundedNativeBetaBody(streamRequest([new Uint8Array(0)],headers)),null);
+  }
+  const bytes=new TextEncoder().encode("{}");
+  await assert.rejects(boundedNativeBetaBody(streamRequest([bytes])),(e:unknown)=>e instanceof NativeBetaRequestError&&e.status===415);
+  await assert.rejects(boundedNativeBetaBody(streamRequest([bytes],{"Content-Length":"0"})),(e:unknown)=>e instanceof NativeBetaRequestError&&e.status===415);
+  await assert.rejects(boundedNativeBetaBody(streamRequest([bytes],{"Content-Length":"0","Content-Type":"application/json"})),(e:unknown)=>e instanceof NativeBetaRequestError&&e.status===400);
+  await assert.rejects(boundedNativeBetaBody(streamRequest([],{"Content-Length":"1","Content-Type":"application/json"})),(e:unknown)=>e instanceof NativeBetaRequestError&&e.status===400);
+  await assert.rejects(boundedNativeBetaBody(streamRequest([],{"Content-Encoding":"gzip"})),(e:unknown)=>e instanceof NativeBetaRequestError&&e.status===415);
+});
+test("untyped POST stream with declared zero still requires EOF before deadline",async()=>{
+  const request=new Request("https://example.test",{method:"POST",headers:{"Content-Length":"0"},
+    body:new ReadableStream<Uint8Array>({start(){}}),duplex:"half"} as RequestInit & {duplex:"half"});
+  await assert.rejects(boundedNativeBetaBody(request,128,10),(e:unknown)=>e instanceof NativeBetaRequestError&&e.status===408);
+});
