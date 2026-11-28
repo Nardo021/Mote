@@ -56,6 +56,8 @@ class NativeWs {
     this.waiters = [];
     this.buffer = Buffer.alloc(0);
     this.closed = false;
+    this.closeCode = null;
+    this.closeReason = null;
     socket.on("data", data => this.receive(data));
     socket.on("close", () => {
       this.closed = true;
@@ -90,7 +92,7 @@ class NativeWs {
         for (let i = 0; i < length; i++) payload[i] ^= key[i % 4];
       }
       this.buffer = this.buffer.subarray(pos + length);
-      if (opcode === 8) { this.closed = true; this.socket.destroy(); return; }
+      if (opcode === 8) { this.closeCode=payload.length>=2?payload.readUInt16BE(0):null;this.closeReason=payload.length>=2?payload.subarray(2).toString("utf8"):null;this.closed = true; this.socket.destroy(); return; }
       if (opcode === 9) { this.socket.write(wsFrame({}, 10)); continue; }
       if (opcode !== 1) continue;
       let msg;
@@ -104,6 +106,7 @@ class NativeWs {
     }
   }
   send(msg) { this.socket.write(wsFrame(msg)); }
+  probe(text) { const payload=Buffer.from(text);const header=Buffer.from([0x81,0x80|payload.length]);assert.ok(payload.length<126);const mask=randomBytes(4);for(let i=0;i<payload.length;i++)payload[i]^=mask[i%4];this.socket.write(Buffer.concat([header,mask,payload])); }
   waitFor(predicate, timeoutMs = 8_000) {
     const found = this.pending.findIndex(predicate);
     if (found >= 0) return Promise.resolve(this.pending.splice(found, 1)[0]);
@@ -244,8 +247,16 @@ async function main(){
   try{await assert.rejects(connect(idB,secretB),/WebSocket HTTP 429/);}
   finally{for(const s of held)s.close();}
   await Promise.all(held.map(s=>waitClosed(s)));
-  // Real oversized frame is rejected before queueing or D1 query.
+  // Deterministically schedule nine production message handlers together;
+  // no fixture bypass for the queue implementation itself.
   let wsB=await connect(idB,secretB);
+  wsB.send({type:"auth",version:1,device_id:idB,credential:secretB,platform:"windows",actions:["lock"]});
+  assert.equal((await wsB.waitFor(x=>x.type==="auth_result")).status,"ok");
+  wsB.probe("__native_ci_queue_probe");await waitClosed(wsB);
+  assert.equal(wsB.closeCode,4408);assert.equal(wsB.closeReason,"frame_backpressure");
+  console.log("NATIVE_BETA_LOCAL_QUEUE_PASS: actual production queue rejects ninth concurrent handler");
+  // Real oversized frame is rejected before queueing or D1 query.
+  wsB=await connect(idB,secretB);
   wsB.send({type:"auth",version:1,device_id:idB,credential:secretB,platform:"windows",actions:["lock"]});
   assert.equal((await wsB.waitFor(x=>x.type==="auth_result")).status,"ok");
   wsB.send({type:"heartbeat",version:1,device_id:idB,sent_at:Date.now(),padding:"x".repeat(9000)});
@@ -253,6 +264,17 @@ async function main(){
   wsB=await connect(idB,secretB);
   wsB.send({type:"auth",version:1,device_id:idB,credential:secretB,platform:"windows",actions:["lock"]});
   assert.equal((await wsB.waitFor(x=>x.type==="auth_result")).status,"ok");
+  // Let the hibernatable socket go idle, then require a different constructor
+  // marker on the SAME connection. No traffic on this tenant during the wait.
+  wsB.probe("__native_ci_instance");
+  const before=(await wsB.waitFor(x=>x.type==="ci_instance")).instance;
+  await new Promise(r=>setTimeout(r,12000));
+  wsB.probe("__native_ci_instance");
+  const after=(await wsB.waitFor(x=>x.type==="ci_instance")).instance;
+  assert.notEqual(after,before,"local runtime must actually reconstruct the tenant");
+  wsB.send({type:"heartbeat",version:1,device_id:idB,sent_at:Date.now()});
+  assert.equal((await wsB.waitFor(x=>x.type==="heartbeat_ack")).type,"heartbeat_ack");
+  console.log("NATIVE_BETA_LOCAL_HIBERNATION_PASS: reconstructed instance, same live socket, revalidated heartbeat");
   assert.equal((await call("/__native_ci_revoke_b",{method:"POST"})).status,200);
   assert.equal((await call("/cloud/v1/me",{token:b.accessToken})).status,401);
   assert.equal((await call("/cloud/v1/devices/"+idB+"/commands",{method:"POST",token:b.accessToken,body:{action:"lock"}})).status,401);
