@@ -68,7 +68,7 @@ test("storage failure rolls back all bucket charges; invalid source cannot alloc
     assert.equal(f.db.prepare("SELECT count(*) n FROM quota_buckets").get()?.n,0);
   }finally{f.db.close();}
 });
-const post=(body:BodyInit,headers:Record<string,string>={"Content-Type":"application/json"})=>new Request("https://example.test",{method:"POST",headers,body});
+const post=(body:string,headers:Record<string,string>={"Content-Type":"application/json"})=>new Request("https://example.test",{method:"POST",headers,body});
 test("bounded body preserves bytes and accepts bodyless GET or POST",async()=>{
   const bytes=await boundedNativeBetaBody(post('{"x":1}'));
   assert.equal(new TextDecoder().decode(bytes!), '{"x":1}');
