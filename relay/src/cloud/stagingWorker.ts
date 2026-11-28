@@ -47,16 +47,37 @@ function respond(status: number, body: unknown): Response {
 }
 
 function gateMatches(provided: string | null, configured: string | undefined): boolean {
-  if (!provided || !configured || configured.length < 32 ||
-      provided.length !== configured.length) return false;
-  return timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(configured, "utf8"));
+  if (!provided || !configured || configured.length < 32) return false;
+  const expected = Buffer.from(configured, "utf8");
+  const actual = Buffer.from(provided, "utf8");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
 async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
   const declared = Number(request.headers.get("Content-Length") ?? 0);
   if (declared > 16_384) return null;
-  const text = await request.text();
-  if (Buffer.byteLength(text, "utf8") > 16_384) return null;
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let size = 0;
+  let text = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 16_384) {
+        await reader.cancel();
+        return null;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
   try {
     const parsed: unknown = JSON.parse(text);
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
