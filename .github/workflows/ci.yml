@@ -249,7 +249,8 @@ jobs:
       - name: Select Xcode
         run: |
           set -euo pipefail
-          sudo xcode-select -s /Applications/Xcode_26.1.1.app/Contents/Developer
+          # The runner installs iOS 26.5 runtime, not iOS 26.1.
+          sudo xcode-select -s /Applications/Xcode_26.5.app/Contents/Developer
           xcodebuild -version
       - name: Test Cloud API contract
         run: swift test --package-path ios
