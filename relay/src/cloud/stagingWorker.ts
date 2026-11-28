@@ -8,6 +8,7 @@ import {
 } from "./appleIdentity.js";
 import { CloudIdentityRepository, type CloudD1Database } from "./identityRepository.js";
 import { CloudPairingRepository } from "./pairingRepository.js";
+import { NativeBetaIdentityRepository } from "./nativeBetaIdentity.js";
 import { authorizeCloudCommandAdmission, authorizeCloudDeviceAdmission, cloudTenantObjectKey } from "./tenantAdmission.js";
 
 /**
@@ -32,6 +33,8 @@ export type CloudStagingEnv = Readonly<{
 type HandlerDependencies = Readonly<{
   jwks?: () => Promise<AppleJwks>;
   now?: () => number;
+  /** Candidate identity-only harness; never selected by a deployed env/header. */
+  nativeBetaIdentityOnly?: true;
 }>;
 
 const SECURITY_HEADERS = {
@@ -119,8 +122,16 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
     const nowMs = (deps.now ?? Date.now)();
     const repo = new CloudIdentityRepository(env.CLOUD_DB);
     const pairing = new CloudPairingRepository(env.CLOUD_DB);
+    const native = deps.nativeBetaIdentityOnly === true ? new NativeBetaIdentityRepository(env.CLOUD_DB) : null;
 
     try {
+      // Incomplete native mode must never fall through to old pairing, device,
+      // or command paths. This option is only used by the isolated tests.
+      if (native && !((request.method === "GET" && ["/cloud/v1/health", "/cloud/v1/me"].includes(url.pathname)) ||
+        (request.method === "POST" && ["/cloud/v1/auth/challenge", "/cloud/v1/auth/apple",
+          "/cloud/v1/session/refresh", "/cloud/v1/session/logout"].includes(url.pathname)))) {
+        return respond(404, { error: "not_found" });
+      }
       if (url.pathname === "/cloud/v1/health" && request.method === "GET") {
         return respond(200, { service: "mote-cloud", status: "staging" });
       }
@@ -132,7 +143,8 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
       if (url.pathname === "/cloud/v1/auth/apple" && request.method === "POST") {
         const body = await jsonBody(request);
         if (typeof body?.identityToken !== "string" ||
-            typeof body.challengeId !== "string") {
+            typeof body.challengeId !== "string" ||
+            (native && body.invitation !== undefined && typeof body.invitation !== "string")) {
           return respond(400, { error: "invalid_request" });
         }
         const expectedNonceHash = await repo.pendingChallengeHash(body.challengeId, nowMs);
@@ -148,6 +160,11 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         if (!(await repo.consumeChallenge(body.challengeId, expectedNonceHash, nowMs))) {
           return respond(401, { error: "authentication_failed" });
         }
+        if (native) {
+          const login = await native.signInVerifiedSubject(identity.subject,
+            typeof body.invitation === "string" ? body.invitation : undefined, nowMs);
+          return login ? respond(200, login) : respond(403, { error: "beta_admission_required" });
+        }
         const accountId = await repo.createOrGetAccount(identity.subject, nowMs);
         if (!accountId) return respond(403, { error: "account_disabled" });
         return respond(200, { accountId, ...(await repo.issueSession(accountId, nowMs)) });
@@ -156,12 +173,16 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
       if (url.pathname === "/cloud/v1/session/refresh" && request.method === "POST") {
         const body = await jsonBody(request);
         if (typeof body?.refreshToken !== "string") return respond(400, { error: "invalid_request" });
-        const tokens = await repo.rotateRefresh(body.refreshToken, nowMs);
+        const tokens = native ? await native.rotateRefresh(body.refreshToken, nowMs) : await repo.rotateRefresh(body.refreshToken, nowMs);
         return tokens ? respond(200, tokens) : respond(401, { error: "unauthenticated" });
       }
 
       if (url.pathname === "/cloud/v1/session/logout" && request.method === "POST") {
         const raw = bearerToken(request);
+        if (native) {
+          return raw && await native.revokeAccessSession(raw, nowMs)
+            ? respond(204, null) : respond(401, { error: "unauthenticated" });
+        }
         if (!raw || !(await repo.authenticateAccess(raw, nowMs))) {
           return respond(401, { error: "unauthenticated" });
         }
@@ -174,7 +195,7 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         request.method === "GET"
       ) {
         const raw = bearerToken(request);
-        const session = raw ? await repo.authenticateAccess(raw, nowMs) : null;
+        const session = raw ? await (native ?? repo).authenticateAccess(raw, nowMs) : null;
         if (!session) return respond(401, { error: "unauthenticated" });
         if (url.pathname === "/cloud/v1/me") {
           return respond(200, { accountId: session.accountId });

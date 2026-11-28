@@ -5,7 +5,9 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import test from "node:test";
 
 import type { AppleJwks } from "../src/cloud/appleIdentity.js";
-import type { CloudD1Database, CloudD1Statement } from "../src/cloud/identityRepository.js";
+import { CloudIdentityRepository, type CloudD1Database, type CloudD1Statement } from "../src/cloud/identityRepository.js";
+import { PrivateBetaAdmissionRepository } from "../src/cloud/privateBetaAdmission.js";
+import { NativeBetaIdentityRepository } from "../src/cloud/nativeBetaIdentity.js";
 import { authorizeCloudCommandAdmission, authorizeCloudDeviceAdmission, cloudTenantObjectKey } from "../src/cloud/tenantAdmission.js";
 import {
   createCloudStagingHandler,
@@ -49,12 +51,13 @@ class SqliteStatement implements CloudD1Statement {
     return { meta: { changes: Number(result.changes) + (triggered ? 1 : 0) } };
   }
 }
-function newDb(countTriggerWrites = false): { raw: DatabaseSync; binding: CloudD1Database } {
+function newDb(countTriggerWrites = false, nativeBeta = false): { raw: DatabaseSync; binding: CloudD1Database } {
   const raw = new DatabaseSync(":memory:");
   raw.exec("PRAGMA foreign_keys = ON");
   raw.exec(db1);
   raw.exec(db2);
   raw.exec(db3);
+  if (nativeBeta) raw.exec(readFileSync(new URL("../../cloud/pending-migrations/0004_native_beta_admission.sql", import.meta.url), "utf8"));
   return { raw, binding: { prepare: (sql) => new SqliteStatement(raw, sql, [], countTriggerWrites) } };
 }
 
@@ -69,15 +72,16 @@ function appleToken(nonce: string, subject: string): string {
   return `${message}.${sign("RSA-SHA256", Buffer.from(message), privateKey).toString("base64url")}`;
 }
 
-function harness(countTriggerWrites = false) {
-  const { raw, binding } = newDb(countTriggerWrites);
+function harness(countTriggerWrites = false, nativeBeta = false) {
+  const { raw, binding } = newDb(countTriggerWrites, nativeBeta);
   const env: CloudStagingEnv = {
     CLOUD_DB: binding,
     MOTE_CLOUD_STAGING_ENABLED: "true",
     MOTE_CLOUD_STAGING_GATE: gate,
     APPLE_CLIENT_ID: audience,
   };
-  const handler = createCloudStagingHandler({ now: () => nowMs, jwks: async () => jwks });
+  const handler = createCloudStagingHandler({ now: () => nowMs, jwks: async () => jwks,
+    ...(nativeBeta ? { nativeBetaIdentityOnly: true as const } : {}) });
   async function request(
     path: string, method = "GET", body?: unknown, token?: string, customGate?: string,
   ): Promise<{ status: number; body: any }> {
@@ -103,7 +107,7 @@ function harness(countTriggerWrites = false) {
     assert.equal(login.status, 200);
     return { login: login.body, challenge };
   }
-  return { raw, env, handler, request, signIn };
+  return { raw, binding, env, handler, request, signIn };
 }
 
 test("staging Worker fails closed if not explicitly enabled or gate is invalid", async () => {
@@ -483,4 +487,87 @@ test("owner revocation is idempotent, hides device and prevents fresh admission"
     await request("/cloud/v1/session/logout", "POST", undefined, a.accessToken);
     assert.equal((await request(path, "POST", undefined, a.accessToken)).status, 401);
   } finally { raw.close(); }
+});
+
+test("native beta login requires verified Apple proof and active admission, no legacy fallback", async () => {
+  const { raw, binding, request } = harness(false, true);
+  const beta = new PrivateBetaAdmissionRepository(binding);
+  try {
+    const issued = await beta.issueInvitation(nowMs, nowMs + 60_000, nowMs + 600_000);
+    async function login(subject: string, invitation?: string, wrongNonce = false) {
+      const c = await request("/cloud/v1/auth/challenge", "POST");
+      assert.equal(c.status, 201);
+      const input = { challengeId: c.body.challengeId,
+        identityToken: appleToken(wrongNonce ? "not-the-server-nonce-value" : c.body.nonce, subject),
+        ...(invitation === undefined ? {} : { invitation }) };
+      return { result: await request("/cloud/v1/auth/apple", "POST", input), input };
+    }
+    assert.equal((await login("native-a")).result.status, 403);
+    assert.equal((await login("native-a", issued.invitation, true)).result.status, 401);
+    assert.equal((raw.prepare("SELECT count(*) AS n FROM cloud_accounts").get())?.n, 0);
+    assert.equal((raw.prepare("SELECT count(*) AS n FROM cloud_sessions").get())?.n, 0);
+    const accepted = await login("native-a", issued.invitation);
+    assert.equal(accepted.result.status, 200);
+    const tokens = accepted.result.body;
+    assert.equal(tokens.refreshExpiresAtMs, issued.membershipExpiresAtMs);
+    assert.equal(tokens.accessExpiresAtMs, issued.membershipExpiresAtMs);
+    assert.equal((await request("/cloud/v1/auth/apple", "POST", accepted.input)).status, 401);
+    assert.equal((await login("native-b", issued.invitation)).result.status, 403);
+    const again = await login("native-a");
+    assert.equal(again.result.status, 200);
+    assert.equal(again.result.body.accountId, tokens.accountId);
+    assert.equal((await request("/cloud/v1/me", "GET", undefined, tokens.accessToken)).status, 200);
+    // A valid legacy session on the same admitted account cannot enter the candidate path.
+    const old = await new CloudIdentityRepository(binding).issueSession(tokens.accountId, nowMs);
+    assert.equal((await request("/cloud/v1/me", "GET", undefined, old.accessToken)).status, 401);
+    assert.equal((await request("/cloud/v1/session/refresh", "POST", { refreshToken: old.refreshToken })).status, 401);
+    assert.equal((await request("/cloud/v1/pairings", "POST", {})).status, 404);
+    assert.equal((await request("/cloud/v1/devices", "GET", undefined, tokens.accessToken)).status, 404);
+  } finally { raw.close(); }
+});
+
+test("native beta session refresh, expiry, logout, and membership revocation fail closed", async () => {
+  const { raw, binding, request } = harness(false, true);
+  try {
+    const beta = new PrivateBetaAdmissionRepository(binding);
+    const native = new NativeBetaIdentityRepository(binding);
+    const issued = await beta.issueInvitation(nowMs, nowMs + 60_000, nowMs + 600_000);
+    const login = await native.signInVerifiedSubject("native-a", issued.invitation, nowMs);
+    assert.ok(login);
+    assert.equal(await native.authenticateAccess(login.accessToken, issued.membershipExpiresAtMs), null);
+    assert.equal(await native.rotateRefresh(login.refreshToken, issued.membershipExpiresAtMs), null);
+    const r = await request("/cloud/v1/session/refresh", "POST", { refreshToken: login.refreshToken });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.refreshExpiresAtMs, issued.membershipExpiresAtMs);
+    assert.equal((await request("/cloud/v1/session/refresh", "POST", { refreshToken: login.refreshToken })).status, 401);
+    assert.equal((await request("/cloud/v1/me", "GET", undefined, login.accessToken)).status, 401);
+    assert.equal((await request("/cloud/v1/session/logout", "POST", undefined, r.body.accessToken)).status, 204);
+    assert.equal((await request("/cloud/v1/me", "GET", undefined, r.body.accessToken)).status, 401);
+    const next = await native.signInVerifiedSubject("native-a", undefined, nowMs);
+    assert.ok(next);
+    assert.equal(await beta.revokeMember("native-a", nowMs), true);
+    assert.equal(await native.authenticateAccess(next.accessToken, nowMs), null);
+    assert.equal(await native.rotateRefresh(next.refreshToken, nowMs), null);
+    assert.equal(await native.signInVerifiedSubject("native-a", undefined, nowMs), null);
+  } finally { raw.close(); }
+});
+
+test("native beta guarded issuance refuses a disabled account and remains fail closed on missing schema", async () => {
+  const { raw, binding } = harness(false, true);
+  try {
+    const beta = new PrivateBetaAdmissionRepository(binding);
+    const native = new NativeBetaIdentityRepository(binding);
+    const issued = await beta.issueInvitation(nowMs, nowMs + 60_000, nowMs + 600_000);
+    const accountId = await new CloudIdentityRepository(binding).createOrGetAccount("native-disabled", nowMs);
+    raw.prepare("UPDATE cloud_accounts SET status='disabled' WHERE id=?").run(accountId);
+    assert.equal(await native.signInVerifiedSubject("native-disabled", issued.invitation, nowMs), null);
+    assert.equal(await beta.isActiveMember("native-disabled", nowMs), false);
+    assert.equal((raw.prepare("SELECT count(*) AS n FROM cloud_sessions").get())?.n, 0);
+  } finally { raw.close(); }
+  const missing = newDb();
+  try {
+    const native = new NativeBetaIdentityRepository(missing.binding);
+    await assert.rejects(native.signInVerifiedSubject("native-a", "a".repeat(43), nowMs));
+    await assert.rejects(native.authenticateAccess("a".repeat(43), nowMs));
+  } finally { missing.raw.close(); }
 });

@@ -37,3 +37,8 @@ WHEN NEW.invitation_hash IS NOT OLD.invitation_hash
 BEGIN
   SELECT RAISE(ABORT, 'immutable beta admission');
 END;
+
+-- Native-issued sessions are explicitly bound to one invitation/membership.
+-- Legacy sessions retain NULL and are never accepted by native beta auth.
+ALTER TABLE cloud_sessions ADD COLUMN beta_invitation_hash TEXT
+  REFERENCES cloud_beta_invitations(invitation_hash);
