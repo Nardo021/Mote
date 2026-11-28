@@ -42,3 +42,21 @@ END;
 -- Legacy sessions retain NULL and are never accepted by native beta auth.
 ALTER TABLE cloud_sessions ADD COLUMN beta_invitation_hash TEXT
   REFERENCES cloud_beta_invitations(invitation_hash);
+
+-- Pairing start authorization is distinct from login, QR claim, and device/poll credentials.
+CREATE TABLE cloud_beta_pairing_starts (
+  start_hash TEXT PRIMARY KEY NOT NULL CHECK (length(start_hash)=64 AND start_hash NOT GLOB '*[^0-9a-f]*'),
+  account_id TEXT NOT NULL REFERENCES cloud_accounts(id),
+  session_id TEXT NOT NULL REFERENCES cloud_sessions(id),
+  membership_hash TEXT NOT NULL REFERENCES cloud_beta_invitations(invitation_hash),
+  created_at_ms INTEGER NOT NULL CHECK (created_at_ms > 0),
+  expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > created_at_ms AND expires_at_ms <= created_at_ms + 300000)
+);
+ALTER TABLE cloud_pairing_tickets ADD COLUMN beta_start_hash TEXT REFERENCES cloud_beta_pairing_starts(start_hash);
+CREATE UNIQUE INDEX idx_cloud_beta_pairing_single_use ON cloud_pairing_tickets(beta_start_hash) WHERE beta_start_hash IS NOT NULL;
+-- A native ticket cannot be unbound or reassigned. Cancellation and expiry
+-- retain the ticket as the single-use tombstone.
+CREATE TRIGGER cloud_beta_pairing_binding_immutable
+BEFORE UPDATE OF beta_start_hash ON cloud_pairing_tickets
+WHEN NEW.beta_start_hash IS NOT OLD.beta_start_hash
+BEGIN SELECT RAISE(ABORT, 'immutable beta pairing binding'); END;
