@@ -68,6 +68,19 @@
       <StackPanel Visibility="{Binding ShowCloudPanel, Converter={StaticResource ShowWhenTrue}}">
         <Button Content="{Binding ConnectionButton}" Click="OnConnect"
                 IsEnabled="{Binding CanCloudConnect}" Padding="12,6" Margin="0,12,0,0" HorizontalAlignment="Left" />
+        <TextBlock Style="{StaticResource Section}" Text="PAIR WITH IPHONE" />
+        <StackPanel Orientation="Horizontal">
+          <Button Content="Start / resume pairing" IsEnabled="{Binding CanCloudPair}" Click="OnCloudPair" Padding="10,6" Margin="0,0,8,0" />
+          <Button Content="Cancel pairing" IsEnabled="{Binding CanCloudPair}" Click="OnCloudCancel" Padding="10,6" />
+        </StackPanel>
+        <TextBlock Text="{Binding CloudPairingMessage}" TextWrapping="Wrap" Margin="0,8,0,0" />
+        <StackPanel Visibility="{Binding ShowCloudQr, Converter={StaticResource ShowWhenTrue}}" Margin="0,12,0,0">
+          <Image Source="{Binding CloudQr}" Width="264" Height="264" Stretch="Uniform"
+                 RenderOptions.BitmapScalingMode="NearestNeighbor" AutomationProperties.Name="Mote pairing QR code" />
+          <TextBlock Text="{Binding CloudVerificationCode}" HorizontalAlignment="Center" FontSize="28"
+                     FontWeight="SemiBold" FontFamily="Consolas" Margin="0,8,0,0" />
+          <TextBlock Text="Compare this code on your iPhone before approving." TextWrapping="Wrap" HorizontalAlignment="Center" />
+        </StackPanel>
       </StackPanel>
       <StackPanel Visibility="{Binding IsSelfHost, Converter={StaticResource ShowWhenTrue}}">
       <TextBlock Style="{StaticResource Section}" Text="CONNECTION" />

@@ -39,7 +39,16 @@ public partial class App : Application
                 network: new NetworkMonitor(), power: new PowerMonitor()),
             wantsConnection => trustedOrigin is null ? null : AgentHost.CreateCloudSession(trustedOrigin,
                 new CloudIdentityStore(trustedOrigin), new Win32WorkstationLock(),
-                Environment.MachineName, wantsConnection));
+                Environment.MachineName, wantsConnection),
+            cloudNetworkFactory: () => new NetworkMonitor(),
+            cloudPowerFactory: () => new PowerMonitor(),
+            pairingFactory: () =>
+            {
+                var origin = trustedOrigin ?? throw new InvalidOperationException("Cloud origin unavailable.");
+                var store = new CloudIdentityStore(origin);
+                var transport = new CloudPairingTransport(origin);
+                return (store, new CloudPairingCoordinator(transport, store), transport);
+            });
         try
         {
             await host.StartAsync().ConfigureAwait(true);

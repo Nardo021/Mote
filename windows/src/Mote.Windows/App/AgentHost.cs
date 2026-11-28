@@ -21,6 +21,11 @@ public sealed class AgentHost
     private bool _shutdown;
     private bool _cloudConfigured;
     private bool _cloudSetupFailed;
+    private Func<bool, CloudAgentSession?>? _cloudFactory;
+    private CloudPairingCoordinator? _cloudPairing;
+    private CloudIdentityStore? _cloudIdentity;
+    private IDisposable? _cloudPairingResource;
+    private bool _cloudMonitorsAttached;
     public AgentHost()
         : this(
             new SettingsStore(),
@@ -72,7 +77,9 @@ public sealed class AgentHost
         DesktopModeStore modes, bool existingLegacy, CloudOrigin? trustedOrigin,
         Func<AgentCoordinator> legacyFactory,
         Func<bool, CloudAgentSession?> cloudFactory,
-        INetworkMonitor? cloudNetwork = null, IPowerMonitor? cloudPower = null)
+        INetworkMonitor? cloudNetwork = null, IPowerMonitor? cloudPower = null,
+        Func<INetworkMonitor>? cloudNetworkFactory = null, Func<IPowerMonitor>? cloudPowerFactory = null,
+        Func<(CloudIdentityStore Store, CloudPairingCoordinator Coordinator, IDisposable Resource)>? pairingFactory = null)
     {
         var selected = modes.Load(existingLegacy, trustedOrigin is not null);
         var host = new AgentHost(modeAware: true)
@@ -86,9 +93,20 @@ public sealed class AgentHost
             host._agent = legacyFactory();
         else if (selected.Mode == DesktopMode.Cloud && trustedOrigin is not null)
         {
-            host._cloudNetwork = cloudNetwork;
-            host._cloudPower = cloudPower;
-            try { host._cloud = cloudFactory(selected.CloudWantsConnection); }
+            host._cloudNetwork = cloudNetwork ?? cloudNetworkFactory?.Invoke();
+            host._cloudPower = cloudPower ?? cloudPowerFactory?.Invoke();
+            host._cloudFactory = cloudFactory;
+            try
+            {
+                host._cloud = cloudFactory(selected.CloudWantsConnection);
+                if (pairingFactory is not null)
+                {
+                    var pairing = pairingFactory();
+                    host._cloudIdentity = pairing.Store;
+                    host._cloudPairing = pairing.Coordinator;
+                    host._cloudPairingResource = pairing.Resource;
+                }
+            }
             catch (Exception error) when (error is CredentialStoreException or CloudPairingException)
             { host._cloudSetupFailed = true; }
         }
@@ -103,6 +121,7 @@ public sealed class AgentHost
     internal bool CloudHasIdentity => _cloud is not null;
     internal bool CloudWantsConnection => _preferences.CloudWantsConnection;
     internal bool CloudSetupFailed => _cloudSetupFailed;
+    internal bool CanCloudPair => ActiveMode == DesktopMode.Cloud && !_cloudSetupFailed && _cloud is null && _cloudPairing is not null;
     internal ConnectionPhase Phase => _agent?.Relay.Phase ?? _cloud?.Relay.Phase ??
         (ActiveMode == DesktopMode.Blocked || _cloudSetupFailed ? ConnectionPhase.Error : ConnectionPhase.NotConfigured);
     internal string? LastError => _agent?.Relay.LastError ?? _cloud?.Relay.LastError;
@@ -125,20 +144,84 @@ public sealed class AgentHost
             _started = true;
             if (_agent is not null)
                 await _agent.StartAsync(cancellationToken).ConfigureAwait(false);
-            else if (_cloud is not null)
+            else if (ActiveMode == DesktopMode.Cloud)
             {
-                if (_cloudNetwork is not null)
-                {
-                    await _cloud.NoteNetworkAsync(_cloudNetwork.Availability).ConfigureAwait(false);
-                    _cloudNetwork.AvailabilityChanged += OnNetwork;
-                    _cloudNetwork.PathChanged += OnPath;
-                }
-                if (_cloudPower is not null) _cloudPower.Transitioned += OnPower;
-                if (_preferences.CloudWantsConnection)
-                    await _cloud.StartAsync(cancellationToken).ConfigureAwait(false);
+                AttachCloudMonitors();
+                await StartCloudIfPresentAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         finally { _lifecycle.Release(); }
+    }
+
+    private PowerTransition? _lastPower;
+
+    private void AttachCloudMonitors()
+    {
+        if (_cloudMonitorsAttached) return;
+        _cloudMonitorsAttached = true;
+        if (_cloudNetwork is not null)
+        {
+            _cloudNetwork.AvailabilityChanged += OnNetwork;
+            _cloudNetwork.PathChanged += OnPath;
+        }
+        if (_cloudPower is not null) _cloudPower.Transitioned += OnPower;
+    }
+
+    private async Task StartCloudIfPresentAsync(CancellationToken token)
+    {
+        if (_cloud is null || _cloudSetupFailed) return;
+        if (_cloudNetwork is not null)
+            await _cloud.NoteNetworkAsync(_cloudNetwork.Availability).ConfigureAwait(false);
+        if (_lastPower == PowerTransition.Suspend)
+            await _cloud.NotePowerAsync(PowerTransition.Suspend).ConfigureAwait(false);
+        if (_preferences.CloudWantsConnection)
+            await _cloud.StartAsync(token).ConfigureAwait(false);
+    }
+
+    // Every operation is serialized with startup/shutdown. A persisted pending
+    // ticket must be resumed or cancelled; never replace it with a new QR.
+    internal async Task<CloudPairingDisplay?> BeginOrResumeCloudPairingAsync(string deviceName)
+    {
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            RequireCloudPairing();
+            if (_cloudIdentity!.ReadPending() is null && _cloudIdentity.Read() is null)
+                return await _cloudPairing!.BeginAsync(deviceName).ConfigureAwait(false);
+            var display = await _cloudPairing!.ResumeDisplayAsync().ConfigureAwait(false);
+            await AdoptApprovedCloudIdentityAsync().ConfigureAwait(false);
+            return display;
+        }
+        finally { _lifecycle.Release(); }
+    }
+
+    internal async Task<CloudPairingStatus> ResolveCloudPairingAsync(bool cancel)
+    {
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            RequireCloudPairing();
+            var status = cancel
+                ? await _cloudPairing!.CancelAsync().ConfigureAwait(false)
+                : await _cloudPairing!.PollAsync().ConfigureAwait(false);
+            await AdoptApprovedCloudIdentityAsync().ConfigureAwait(false);
+            return status;
+        }
+        finally { _lifecycle.Release(); }
+    }
+
+    private void RequireCloudPairing()
+    {
+        if (_shutdown || !_started || !CanCloudPair || _cloudIdentity is null || _cloudFactory is null)
+            throw new InvalidOperationException("Cloud pairing unavailable.");
+    }
+
+    private async Task AdoptApprovedCloudIdentityAsync()
+    {
+        if (_cloud is not null || _cloudIdentity!.Read() is null) return;
+        _cloud = _cloudFactory!(_preferences.CloudWantsConnection)
+            ?? throw new CloudPairingException("Approved identity could not be loaded.");
+        await StartCloudIfPresentAsync(CancellationToken.None).ConfigureAwait(false);
     }
 
     internal async Task SetCloudConnectionAsync(bool enabled)
@@ -150,7 +233,12 @@ public sealed class AgentHost
                 throw new InvalidOperationException("Cloud connection unavailable.");
             var next = _preferences with { CloudWantsConnection = enabled };
             // Persist before enabling; pause even if persisting a disconnect fails.
-            if (!enabled) await _cloud.DisconnectAsync().ConfigureAwait(false);
+            if (!enabled)
+            {
+                await _cloud.DisconnectAsync().ConfigureAwait(false);
+                // Reflect the actual paused state even when the disk write fails.
+                _preferences = next;
+            }
             _modeStore.Save(next);
             _preferences = next;
             if (enabled) await _cloud.ConnectAsync().ConfigureAwait(false);
@@ -178,6 +266,7 @@ public sealed class AgentHost
             }
             finally
             {
+                _cloudPairingResource?.Dispose();
                 _cloudNetwork?.Dispose();
                 _cloudPower?.Dispose();
             }
@@ -189,7 +278,20 @@ public sealed class AgentHost
         _ = ForwardAsync(session => session.NoteNetworkAsync(availability));
     private void OnPath(object? sender, EventArgs args) => _ = ForwardAsync(session => session.NotePathChangedAsync());
     private void OnPower(object? sender, PowerTransition transition) =>
-        _ = ForwardAsync(session => session.NotePowerAsync(transition));
+        _ = ForwardPowerAsync(transition);
+
+    private async Task ForwardPowerAsync(PowerTransition transition)
+    {
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_shutdown || !_started) return;
+            _lastPower = transition;
+            if (_cloud is not null) await _cloud.NotePowerAsync(transition).ConfigureAwait(false);
+        }
+        catch (Exception) { AgentLog.Info("Cloud power update failed"); }
+        finally { _lifecycle.Release(); }
+    }
 
     private async Task ForwardAsync(Func<CloudAgentSession, Task> action)
     {

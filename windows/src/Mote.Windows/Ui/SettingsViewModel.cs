@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Windows.Media.Imaging;
+using Mote.Windows.Cloud;
 using System.Runtime.CompilerServices;
 using Mote.Windows.Agent;
 using Mote.Windows.Networking;
@@ -74,6 +76,97 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     public bool ShowCloudPanel => !IsSelfHost;
     public bool CanSelectCloud => _host?.CloudConfigured == true;
     public bool CanCloudConnect => _host?.CloudHasIdentity == true;
+    public bool CanCloudPair => _host?.CanCloudPair == true && !IsBusy;
+    private CloudPairingDisplay? _cloudDisplay;
+    private BitmapSource? _cloudQr;
+    private string _cloudPairingMessage = "";
+    private bool _cloudPairingVisible;
+    public BitmapSource? CloudQr
+    {
+        get => _cloudQr;
+        private set { Set(ref _cloudQr, value); PropertyChanged?.Invoke(this, new(nameof(ShowCloudQr))); }
+    }
+    public bool ShowCloudQr => CloudQr is not null;
+    public string CloudVerificationCode => _cloudDisplay?.VerificationCode ?? "";
+    public string CloudPairingMessage { get => _cloudPairingMessage; private set => Set(ref _cloudPairingMessage, value); }
+
+    private void UpdateCloudDisplay(CloudPairingDisplay? display)
+    {
+        _cloudDisplay = display;
+        CloudQr = display is null ? null : CloudQrRenderer.Render(display);
+        PropertyChanged?.Invoke(this, new(nameof(CloudVerificationCode)));
+    }
+
+    private void NotifyCloudControls()
+    {
+        PropertyChanged?.Invoke(this, new(nameof(CanCloudPair)));
+        PropertyChanged?.Invoke(this, new(nameof(CanCloudConnect)));
+    }
+
+    internal void SetCloudPairingVisible(bool visible)
+    {
+        _cloudPairingVisible = visible;
+        if (!visible) UpdateCloudDisplay(null);
+    }
+
+    public async Task BeginCloudPairingAsync()
+    {
+        if (!_cloudPairingVisible || !CanCloudPair) return;
+        IsBusy = true;
+        try
+        {
+            var name = Environment.MachineName.Trim();
+            if (name.Length == 0) name = "Windows";
+            var display = await _host!.BeginOrResumeCloudPairingAsync(name);
+            UpdateCloudDisplay(_cloudPairingVisible ? display : null);
+            CloudPairingMessage = _host.CloudHasIdentity ? "Paired." :
+                display is null ? "No active QR. Start again or check pairing status." :
+                "Scan this QR with Mote on your iPhone and compare the six-digit code.";
+        }
+        catch (Exception)
+        {
+            UpdateCloudDisplay(null);
+            CloudPairingMessage = "Pairing status uncertain. Resume or cancel the saved attempt.";
+        }
+        finally { IsBusy = false; NotifyCloudControls(); ProjectLiveState(); }
+    }
+
+    internal async Task PollCloudPairingAsync()
+    {
+        if (!_cloudPairingVisible || IsBusy || _cloudDisplay is null || !CanCloudPair) return;
+        if (_cloudDisplay.ExpiresAtMs <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+        {
+            UpdateCloudDisplay(null);
+            CloudPairingMessage = "QR expired locally. Checking server status.";
+        }
+        await ResolveCloudPairingAsync(false);
+    }
+
+    public Task CancelCloudPairingAsync() => ResolveCloudPairingAsync(true);
+
+    private async Task ResolveCloudPairingAsync(bool cancel)
+    {
+        if (!CanCloudPair) return;
+        IsBusy = true;
+        try
+        {
+            var status = await _host!.ResolveCloudPairingAsync(cancel);
+            if (status != CloudPairingStatus.Pending) UpdateCloudDisplay(null);
+            CloudPairingMessage = status switch
+            {
+                CloudPairingStatus.Approved => cancel ? "Approved before cancellation. Device remains paired." : "Paired.",
+                CloudPairingStatus.Rejected => cancel ? "Pairing cancelled." : "Pairing rejected.",
+                CloudPairingStatus.Expired => "Pairing expired.",
+                _ => "Waiting for approval.",
+            };
+        }
+        catch (Exception)
+        {
+            UpdateCloudDisplay(null);
+            CloudPairingMessage = "Pairing status uncertain. Resume or cancel the saved attempt.";
+        }
+        finally { IsBusy = false; NotifyCloudControls(); ProjectLiveState(); }
+    }
     public string ActiveModeText => _host?.ActiveMode switch
     {
         DesktopMode.Cloud => "Mote Cloud",
@@ -117,7 +210,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     public bool IsBusy
     {
         get => _busy;
-        private set => Set(ref _busy, value);
+        private set { Set(ref _busy, value); NotifyCloudControls(); }
     }
 
     public bool WantsConnection
@@ -304,7 +397,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
             Detail = host.ActiveMode == DesktopMode.Blocked ? "Choose Self-host or an available Cloud mode, then restart." :
                 host.CloudSetupFailed ? "The stored Cloud identity could not be read." :
                 !host.CloudConfigured ? "No trusted Cloud service is configured in this build." :
-                !HasCredential ? "Cloud QR pairing is not available in this build." :
+                !HasCredential ? "Start or resume pairing and scan the QR with Mote on iPhone." :
                 host.Phase == ConnectionPhase.Error ? "Cloud connection needs attention; no Self-host fallback." :
                 "Cloud uses its own device identity and connection settings.";
             ConnectionButton = StatusCopy.OffersDisconnect(WantsConnection, host.Phase, HasCredential) ? "Disconnect" : "Connect";
@@ -361,7 +454,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
                 ProjectLiveState();
                 return ConnectResult.Started;
             }
-            catch (Exception) { Notice = "Cloud connection setting could not be applied."; return ConnectResult.CredentialUnreadable; }
+            catch (Exception) { Notice = "Cloud connection setting could not be saved. Verify before restarting."; ProjectLiveState(); return ConnectResult.CredentialUnreadable; }
             finally { IsBusy = false; }
         }
         if (IsBusy)
