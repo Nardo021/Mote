@@ -138,7 +138,8 @@ export class CloudTenantRealtime {
     }
 
     if (!a.authenticatedDeviceId) {
-      if (parsed.message.type !== "auth" ||
+      if (this.now() - a.openedAtMs > AUTH_GRACE_MS ||
+          parsed.message.type !== "auth" ||
           parsed.message.device_id !== a.expectedDeviceId) {
         this.disconnect(socket, 4401, "invalid_credentials");
         return;
@@ -227,6 +228,13 @@ export class CloudTenantRealtime {
     if (!attachmentIsValid(a, this.ownerAccountId) ||
         a.authenticatedDeviceId !== deviceId || !(await this.matchesD1(a))) {
       this.disconnect(socket, 4401, "revoked_or_superseded");
+      return { httpStatus: 409, status: "offline" };
+    }
+    // D1 validation above yielded to other events: the socket may have
+    // closed or been superseded. Never send to a stale connection.
+    if (this.devices.get(deviceId) !== socket ||
+        this.now() - (a.lastHeartbeatMs ?? a.openedAtMs) > STALE_SOCKET_MS) {
+      this.disconnect(socket, 4408, "stale_connection");
       return { httpStatus: 409, status: "offline" };
     }
     if (!a.actions?.includes("lock")) {
