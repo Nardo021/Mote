@@ -66,6 +66,9 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
     if (this.#ownerId !== undefined) return this.#ownerId === ownerId;
     // Durable Object storage is the stable tenant boundary across hibernation.
     return this.ctx.blockConcurrencyWhile(async () => {
+      // A concurrent first request may already have initialized the live hub
+      // while this request waited for the input gate. Never replace it.
+      if (this.#ownerId !== undefined) return this.#ownerId === ownerId;
       const stored = await this.ctx.storage.get<string>(OWNER_KEY);
       if (stored !== undefined && stored !== ownerId) return false;
       if (stored === undefined) await this.ctx.storage.put(OWNER_KEY, ownerId);
