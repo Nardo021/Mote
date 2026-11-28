@@ -44,6 +44,9 @@ public partial class SettingsWindow : Window
         _hideRequested();
     }
 
+    private void OnSelectCloud(object sender, RoutedEventArgs e) => _model.SelectMode(true);
+    private void OnSelectSelfHost(object sender, RoutedEventArgs e) => _model.SelectMode(false);
+
     private async void OnSaveUrl(object sender, RoutedEventArgs e)
     {
         await _model.SaveRelayUrlAsync();

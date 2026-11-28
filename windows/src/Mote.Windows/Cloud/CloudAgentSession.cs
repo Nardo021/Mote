@@ -80,6 +80,13 @@ internal sealed class CloudAgentSession : IAsyncDisposable
         return Relay.StartAsync(cancellationToken);
     }
 
+    internal Task ConnectAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        Volatile.Write(ref _wantsConnection, 1);
+        return Relay.StartAsync(cancellationToken);
+    }
+
     internal async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);

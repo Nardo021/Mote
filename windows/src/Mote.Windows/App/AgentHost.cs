@@ -10,6 +10,17 @@ namespace Mote.Windows;
 
 public sealed class AgentHost
 {
+    private AgentCoordinator? _agent;
+    private DesktopModeStore? _modeStore;
+    private DesktopModePreferences _preferences = new(DesktopMode.SelfHost, true);
+    private CloudAgentSession? _cloud;
+    private INetworkMonitor? _cloudNetwork;
+    private IPowerMonitor? _cloudPower;
+    private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    private bool _started;
+    private bool _shutdown;
+    private bool _cloudConfigured;
+    private bool _cloudSetupFailed;
     public AgentHost()
         : this(
             new SettingsStore(),
@@ -31,7 +42,7 @@ public sealed class AgentHost
         INetworkMonitor? network = null,
         IPowerMonitor? power = null)
     {
-        Agent = new AgentCoordinator(
+        _agent = new AgentCoordinator(
             settings,
             credentials,
             workstationLock,
@@ -52,11 +63,143 @@ public sealed class AgentHost
         bool wantsConnection)
         => CloudAgentSession.FromApproved(origin, identityStore, workstationLock, deviceName, wantsConnection);
 
-    public AgentCoordinator Agent { get; }
+    private AgentHost(bool modeAware) { _ = modeAware; }
 
-    public Task StartAsync(CancellationToken cancellationToken = default) =>
-        Agent.StartAsync(cancellationToken);
+    // Mode is immutable for the life of a process. Switching is explicit and
+    // applied only after quitting/reopening Mote, under the single-instance
+    // boundary. Never run both factories, even when Cloud is unavailable.
+    internal static AgentHost CreateDesktop(
+        DesktopModeStore modes, bool existingLegacy, CloudOrigin? trustedOrigin,
+        Func<AgentCoordinator> legacyFactory,
+        Func<bool, CloudAgentSession?> cloudFactory,
+        INetworkMonitor? cloudNetwork = null, IPowerMonitor? cloudPower = null)
+    {
+        var selected = modes.Load(existingLegacy, trustedOrigin is not null);
+        var host = new AgentHost(modeAware: true)
+        {
+            _modeStore = modes,
+            _preferences = selected,
+            ActiveMode = selected.Mode,
+            _cloudConfigured = trustedOrigin is not null,
+        };
+        if (selected.Mode == DesktopMode.SelfHost)
+            host._agent = legacyFactory();
+        else if (selected.Mode == DesktopMode.Cloud && trustedOrigin is not null)
+        {
+            host._cloudNetwork = cloudNetwork;
+            host._cloudPower = cloudPower;
+            try { host._cloud = cloudFactory(selected.CloudWantsConnection); }
+            catch (Exception error) when (error is CredentialStoreException or CloudPairingException)
+            { host._cloudSetupFailed = true; }
+        }
+        return host;
+    }
 
-    public Task ShutdownAsync(CancellationToken cancellationToken = default) =>
-        Agent.ShutdownAsync(cancellationToken);
+    public AgentCoordinator Agent => _agent ?? throw new InvalidOperationException("Self-host is not active.");
+    internal DesktopMode ActiveMode { get; private set; } = DesktopMode.SelfHost;
+    internal DesktopMode NextMode => _preferences.Mode;
+    internal bool ModeAware => _modeStore is not null;
+    internal bool CloudConfigured => _cloudConfigured;
+    internal bool CloudHasIdentity => _cloud is not null;
+    internal bool CloudWantsConnection => _preferences.CloudWantsConnection;
+    internal bool CloudSetupFailed => _cloudSetupFailed;
+    internal ConnectionPhase Phase => _agent?.Relay.Phase ?? _cloud?.Relay.Phase ??
+        (ActiveMode == DesktopMode.Blocked || _cloudSetupFailed ? ConnectionPhase.Error : ConnectionPhase.NotConfigured);
+    internal string? LastError => _agent?.Relay.LastError ?? _cloud?.Relay.LastError;
+
+    internal void SelectNextMode(DesktopMode mode)
+    {
+        if (_modeStore is null || _shutdown || (mode == DesktopMode.Cloud && !_cloudConfigured))
+            throw new InvalidOperationException("This mode is unavailable.");
+        var next = _preferences with { Mode = mode };
+        _modeStore.Save(next);
+        _preferences = next;
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_started || _shutdown) return;
+            _started = true;
+            if (_agent is not null)
+                await _agent.StartAsync(cancellationToken).ConfigureAwait(false);
+            else if (_cloud is not null)
+            {
+                if (_cloudNetwork is not null)
+                {
+                    await _cloud.NoteNetworkAsync(_cloudNetwork.Availability).ConfigureAwait(false);
+                    _cloudNetwork.AvailabilityChanged += OnNetwork;
+                    _cloudNetwork.PathChanged += OnPath;
+                }
+                if (_cloudPower is not null) _cloudPower.Transitioned += OnPower;
+                if (_preferences.CloudWantsConnection)
+                    await _cloud.StartAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally { _lifecycle.Release(); }
+    }
+
+    internal async Task SetCloudConnectionAsync(bool enabled)
+    {
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_shutdown || _cloud is null || _modeStore is null || ActiveMode != DesktopMode.Cloud)
+                throw new InvalidOperationException("Cloud connection unavailable.");
+            var next = _preferences with { CloudWantsConnection = enabled };
+            // Persist before enabling; pause even if persisting a disconnect fails.
+            if (!enabled) await _cloud.DisconnectAsync().ConfigureAwait(false);
+            _modeStore.Save(next);
+            _preferences = next;
+            if (enabled) await _cloud.ConnectAsync().ConfigureAwait(false);
+        }
+        finally { _lifecycle.Release(); }
+    }
+
+    public async Task ShutdownAsync(CancellationToken cancellationToken = default)
+    {
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_shutdown) return;
+            _shutdown = true;
+            if (_cloudNetwork is not null)
+            {
+                _cloudNetwork.AvailabilityChanged -= OnNetwork;
+                _cloudNetwork.PathChanged -= OnPath;
+            }
+            if (_cloudPower is not null) _cloudPower.Transitioned -= OnPower;
+            try
+            {
+                if (_cloud is not null) await _cloud.DisposeAsync().ConfigureAwait(false);
+                if (_agent is not null) await _agent.ShutdownAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                _cloudNetwork?.Dispose();
+                _cloudPower?.Dispose();
+            }
+        }
+        finally { _lifecycle.Release(); }
+    }
+
+    private void OnNetwork(object? sender, NetworkAvailability availability) =>
+        _ = ForwardAsync(session => session.NoteNetworkAsync(availability));
+    private void OnPath(object? sender, EventArgs args) => _ = ForwardAsync(session => session.NotePathChangedAsync());
+    private void OnPower(object? sender, PowerTransition transition) =>
+        _ = ForwardAsync(session => session.NotePowerAsync(transition));
+
+    private async Task ForwardAsync(Func<CloudAgentSession, Task> action)
+    {
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!_shutdown && _started && _cloud is not null)
+                await action(_cloud).ConfigureAwait(false);
+        }
+        catch (Exception) { AgentLog.Info("Cloud lifecycle update failed"); }
+        finally { _lifecycle.Release(); }
+    }
 }
