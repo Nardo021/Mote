@@ -106,3 +106,18 @@ test("native gateway upgrade restricted to device route and downstream response 
   assert.equal(h.forwards[0]!.headers.get("Authorization"),"Bearer "+token);
   assert.equal(h.quotaRequests.length,3);
 });
+
+test("native quota denial accepts verified empty transport stream but rejects data or stalled stream",async()=>{
+  const h=fixture(),headers={"Retry-After":"30"};
+  const stream=(bytes?:Uint8Array)=>new ReadableStream<Uint8Array>({start(c){if(bytes)c.enqueue(bytes);c.close();}});
+  for(const body of [stream(),stream(new Uint8Array(0))]){
+    h.quota(async()=>new Response(body,{status:429,headers}));
+    const r=await h.handler(req("/cloud/v1/health"),h.env);
+    assert.equal(r.status,429);assert.equal(r.headers.get("Retry-After"),"30");
+  }
+  for(const body of [stream(new Uint8Array([1])),new ReadableStream<Uint8Array>({start(){}})]){
+    h.quota(async()=>new Response(body,{status:429,headers}));
+    assert.equal((await h.handler(req("/cloud/v1/health"),h.env)).status,503);
+  }
+  assert.equal(h.forwards.length,0);
+});

@@ -7,8 +7,18 @@ export default {
     const url=new URL(request.url);
     if(url.protocol!=="http:"||url.hostname!=="127.0.0.1"||
         env.MOTE_NATIVE_GATEWAY_HOST!=="mote-native-local.example.test") return new Response(null,{status:503});
-    // Fixture only, selected by compiled test entrypoint, not inbound headers.
-    const handle=createNativeBetaGateway({edgePeer:()=> "192.0.2.1"});
-    return handle(new Request("https://mote-native-local.example.test"+url.pathname+url.search,request),env);
+    // Only this CI fixture selects synthetic peers and a deliberately invalid
+    // DO request. Neither adapter nor its test headers is in deployed config.
+    if(url.pathname==="/__native_ci_ready" && request.method==="GET")return new Response(null,{status:204});
+    const peer=request.headers.get("X-Mote-CI-Peer")??"flow";
+    const ip=({"flow":"192.0.2.1","a":"192.0.2.2","b":"192.0.2.3","c":"192.0.2.4"} as Record<string,string>)[peer];
+    if(!ip)return new Response(null,{status:400});
+    const handle=createNativeBetaGateway({edgePeer:()=>ip});
+    let selected=env;
+    if(request.headers.get("X-Mote-CI-Fault")==="quota" && env.MOTE_NATIVE_QUOTA){
+      const q=env.MOTE_NATIVE_QUOTA;
+      selected={...env,MOTE_NATIVE_QUOTA:{idFromName:name=>q.idFromName(name),get:id=>({fetch:()=>q.get(id).fetch(new Request("https://quota.internal/invalid"))})}};
+    }
+    return handle(new Request("https://mote-native-local.example.test"+url.pathname+url.search,request),selected);
   },
 };

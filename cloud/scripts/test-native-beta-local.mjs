@@ -10,7 +10,7 @@ import {resolve,dirname,join} from "node:path";
 import {fileURLToPath} from "node:url";
 import http from "node:http";
 import {once} from "node:events";
-if(process.env.CI!=="true"||process.argv.length!==2)throw new Error("Isolated CI only");
+if(process.env.CI!=="true"||process.platform!=="linux"||process.argv.length!==2)throw new Error("Isolated CI only");
 const root=resolve(dirname(fileURLToPath(import.meta.url)),"..","..");
 const wrangler=join(root,"node_modules/wrangler/bin/wrangler.js");
 const backend="cloud/wrangler.native.integration.ci.jsonc";
@@ -133,24 +133,37 @@ function connect(id,credential){
     r.once("error",reject);r.end();
   });
 }
-async function call(path,{method="GET",token,body}={}){
+async function call(path,{method="GET",token,body,peer="flow",fault}={}){
   const r=await fetch(base+path,{method,headers:{
     ...(token?{Authorization:"Bearer "+token}:{}),...(body!==undefined?{"Content-Type":"application/json"}:{}),
-    "X-Mote-Staging-Gate":"spoofed","X-Forwarded-For":"198.51.100.1",
+    "X-Mote-Staging-Gate":"spoofed","X-Forwarded-For":"198.51.100.1","X-Mote-CI-Peer":peer,...(fault?{"X-Mote-CI-Fault":fault}:{}),
   },...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.timeout(15000)});
   const text=await r.text();
   return {status:r.status,body:text?JSON.parse(text):null,retry:r.headers.get("Retry-After")};
 }
 async function startWorker(){
-  worker=spawn(process.execPath,[wrangler,"dev","--config",gateway,"--config",backend,"--local","--ip","127.0.0.1","--port",String(port),"--persist-to",state],{cwd:root,env,stdio:["ignore","pipe","pipe"]});
+  worker=spawn(process.execPath,[wrangler,"dev","--config",gateway,"--config",backend,"--local","--ip","127.0.0.1","--port",String(port),"--persist-to",state],{cwd:root,env,detached:true,stdio:["ignore","pipe","pipe"]});
   // Drain output but never print generated tokens or fixture SQL.
   worker.stdout.resume();worker.stderr.resume();
   for(let i=0;i<75;i++){
     if(worker.exitCode!==null)throw Error("Local native runtime exited");
-    try{if((await call("/cloud/v1/health")).status===200)return;}catch{}
+    try{if((await call("/__native_ci_ready")).status===204)return;}catch{}
     await new Promise(r=>setTimeout(r,400));
   }
   throw Error("Local native runtime not ready");
+}
+async function stopWorker(){
+  if(!worker)return;
+  const current=worker;worker=undefined;
+  // The test runner is Linux; terminate the whole isolated Wrangler process
+  // group, not only its parent. Keep the temporary persistence directory.
+  const exited=current.exitCode!==null||current.signalCode!==null?Promise.resolve():once(current,"exit");
+  try{process.kill(-current.pid,"SIGKILL");}catch(error){if(error?.code!=="ESRCH")throw error;}
+  await exited;
+}
+async function waitClosed(device){
+  for(let i=0;i<50&&!device.closed;i++)await new Promise(r=>setTimeout(r,100));
+  assert.ok(device.closed,"native socket must close");
 }
 async function login(subject,invitation,expected=200){
   const c=await call("/cloud/v1/auth/challenge",{method:"POST"});assert.equal(c.status,201);
@@ -168,6 +181,8 @@ async function main(){
   writeFileSync(seed,`INSERT INTO cloud_beta_invitations(invitation_hash,created_at_ms,expires_at_ms,membership_expires_at_ms) VALUES ('${hash(inviteA)}',${now-1000},${now+600000},${now+3600000}),('${hash(inviteB)}',${now-1000},${now+600000},${now+3600000});`,{mode:0o600});
   cli(["d1","execute","CLOUD_DB","--local","--config",backend,"--persist-to",state,"--file",seed]);
   await startWorker();
+  assert.equal((await call("/cloud/v1/health")).status,200);
+  assert.equal((await call("/cloud/v1/health",{fault:"quota"})).status,503);
   await login("native-uninvited",undefined,403);
   const a=await login("native-ci-a",inviteA),b=await login("native-ci-b",inviteB);
   await login("native-replay",inviteA,403);
@@ -191,31 +206,65 @@ async function main(){
   assert.equal((await cmd(a.accessToken,"unlock")).status,422);
   await assert.rejects(connect(id),/WebSocket HTTP 401/);
   await assert.rejects(connect(id,randomBytes(32).toString("base64url")),/WebSocket HTTP 404/);
-  const device=await connect(id,deviceSecret);
+  let device=await connect(id,deviceSecret);
   device.send({type:"auth",version:1,device_id:id,credential:deviceSecret,platform:"windows",actions:["lock"]});
   assert.equal((await device.waitFor(x=>x.type==="auth_result")).status,"ok");
   const pending=cmd(a.accessToken);
   const frame=await device.waitFor(x=>x.type==="command");
   assert.equal(frame.action,"lock");assert.equal(frame.device_id,id);
+  assert.equal((await cmd(a.accessToken)).status,429,"concurrent dispatch must not issue another lock");
   device.send({type:"command_result",version:1,command_id:frame.id,status:"completed",completed_at:Date.now()});
   const completed=await pending;assert.equal(completed.status,200);assert.equal(completed.body.status,"completed");
+  // Auth and result are two charged frames; 58 more are allowed, the next
+  // frame is rejected. This uses the real WebSocket/tenant path, not HTTP quota.
+  for(let i=0;i<58;i++){
+    device.send({type:"heartbeat",version:1,device_id:id,sent_at:Date.now()});
+    assert.equal((await device.waitFor(x=>x.type==="heartbeat_ack")).type,"heartbeat_ack");
+  }
+  device.send({type:"heartbeat",version:1,device_id:id,sent_at:Date.now()});
+  await waitClosed(device);
+  device=await connect(id,deviceSecret);
+  device.send({type:"auth",version:1,device_id:id,credential:deviceSecret,platform:"windows",actions:["lock"]});
+  assert.equal((await device.waitFor(x=>x.type==="auth_result")).status,"ok");
   assert.equal((await call("/cloud/v1/devices/"+id+"/revoke",{method:"POST",token:a.accessToken})).status,204);
+  assert.equal((await cmd(a.accessToken)).status,404);
+  device.send({type:"heartbeat",version:1,device_id:id,sent_at:Date.now()});
+  await waitClosed(device);
   await assert.rejects(connect(id,deviceSecret),/WebSocket HTTP 404/);
-  device.close();
+  console.log("NATIVE_BETA_LOCAL_SOCKET_PASS: bounded frames, concurrent lock rejection, revoked socket closed");
   console.log("NATIVE_BETA_LOCAL_FLOW_PASS: synthetic Apple signature, real D1 admission/pairing, owner isolation, service binding 101, lock result, revoke admission");
-  // One synthetic source, concurrent real DO requests. Align to next minute if
-  // close to rollover so the fixed window assertion is meaningful.
+  // Use a fresh UTC minute so the functional flow cannot charge these buckets.
+  // Bounded parallel batches retain real concurrency without saturating the
+  // local HTTP connection pool. Failure includes counts, not credentials.
   const remain=60000-Date.now()%60000;
-  if(remain<15000)await new Promise(r=>setTimeout(r,remain+200));
-  const outcomes=await Promise.all(Array.from({length:70},()=>call("/cloud/v1/health")));
-  assert.ok(outcomes.some(x=>x.status===429),"Source limit must deny");
-  assert.ok(outcomes.filter(x=>x.status===200).length<=60,"Source limit must cap success");
-  assert.ok(outcomes.every(x=>x.status===200||(x.status===429&&Number(x.retry)>0)));
-  console.log("NATIVE_BETA_LOCAL_QUOTA_PASS: shared SQLite DO, concurrent source cap and Retry-After");
+  await new Promise(r=>setTimeout(r,remain+250));
+  const window=Math.floor(Date.now()/60000);
+  const batch=async(peer,n)=>{
+    const out=[];
+    for(let i=0;i<n;i+=10)out.push(...await Promise.all(Array.from({length:Math.min(10,n-i)},()=>call("/cloud/v1/health",{peer}))));
+    assert.equal(Math.floor(Date.now()/60000),window,"quota test crossed fixed minute");
+    const counts={};
+    for(const x of out)counts[x.status]=(counts[x.status]??0)+1;
+    console.log("NATIVE_QUOTA_STATUS_COUNTS "+JSON.stringify({peer,counts}));
+    assert.ok(out.every(x=>x.status===200||(x.status===429&&Number(x.retry)>0)),"unexpected quota response "+JSON.stringify(counts));
+    return out;
+  };
+  const aOut=await batch("a",70);
+  assert.equal(aOut.filter(x=>x.status===200).length,60);
+  assert.equal(aOut.filter(x=>x.status===429).length,10);
+  const bOut=await batch("b",60);
+  assert.equal(bOut.filter(x=>x.status===200).length,60);
+  assert.equal((await batch("c",1))[0].status,429,"global cap across sources");
+  await stopWorker();
+  await startWorker();
+  assert.equal(Math.floor(Date.now()/60000),window,"restart crossed fixed minute");
+  assert.equal((await batch("c",1))[0].status,429,"persistent global cap after runtime restart");
+  console.log("NATIVE_BETA_LOCAL_QUOTA_PASS: exact source/global caps, concurrent real SQLite DO, Retry-After, runtime restart");
+
 }
 try{await main();}finally{
   for(const socket of sockets)socket.destroy();
-  if(worker&&worker.exitCode===null){worker.kill();await Promise.race([once(worker,"exit"),new Promise(r=>setTimeout(r,3000))]);}
+  await stopWorker();
   if(createdVars)unlinkSync(vars);
   rmSync(state,{recursive:true,force:true,maxRetries:5,retryDelay:200});
 }

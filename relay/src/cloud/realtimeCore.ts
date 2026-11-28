@@ -19,6 +19,8 @@ const STALE_SOCKET_MS = 90_000;
 const AUTH_GRACE_MS = 5_000;
 const MAX_FRAME_BYTES = 8_192;
 const MAX_PENDING = 32;
+export const NATIVE_SOCKET_FRAMES_PER_WINDOW = 60;
+const NATIVE_SOCKET_WINDOW_MS = 60_000;
 
 export type CloudSocketAttachment = {
   kind: "cloud-device";
@@ -29,6 +31,8 @@ export type CloudSocketAttachment = {
   upgradeCredentialHash: string;
   /** Server-selected policy marker, never from a client frame. */
   nativeBeta?: true;
+  nativeFrameWindowMs?: number;
+  nativeFrameCount?: number;
   authenticatedDeviceId?: string;
   credentialHash?: string;
   lastHeartbeatMs?: number;
@@ -138,10 +142,21 @@ export class CloudTenantRealtime {
 
   async onMessage(socket: CloudRealtimeSocket, raw: string | ArrayBuffer): Promise<void> {
     if (this.closed.has(socket)) return;
-    const a = socket.deserializeAttachment();
+    let a = socket.deserializeAttachment();
     if (!attachmentIsValid(a, this.ownerAccountId) || (a.nativeBeta === true) !== this.nativeBeta) {
       socket.close(4401, "invalid_session");
       return;
+    }
+    if (this.nativeBeta) {
+      const now=this.now(),start=a.nativeFrameWindowMs??now,count=a.nativeFrameCount??0;
+      if(!Number.isSafeInteger(start)||!Number.isSafeInteger(count)||start>now||count<0||count>NATIVE_SOCKET_FRAMES_PER_WINDOW||
+        (a.nativeFrameWindowMs===undefined)!==(a.nativeFrameCount===undefined)){
+        this.disconnect(socket,4401,"invalid_session");return;
+      }
+      const reset=now-start>=NATIVE_SOCKET_WINDOW_MS;
+      if(!reset&&count>=NATIVE_SOCKET_FRAMES_PER_WINDOW){this.disconnect(socket,4408,"frame_quota");return;}
+      a={...a,nativeFrameWindowMs:reset?now:start,nativeFrameCount:reset?1:count+1};
+      socket.serializeAttachment(a);
     }
     const text = rawDataToString(raw);
     if (Buffer.byteLength(text, "utf8") > MAX_FRAME_BYTES) {

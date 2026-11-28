@@ -61,6 +61,26 @@ async function charge(quota: QuotaNamespace, source: string, deadline: number): 
   }
 }
 
+// DO transport can represent a bodyless 429 as an empty readable stream.
+async function emptyQuotaResponse(response: Response, deadlineMs: number): Promise<boolean> {
+  if (!response.body) return true;
+  const reader=response.body.getReader();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout=new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error("quota body timeout")),deadlineMs);});
+  try {
+    for (;;) {
+      const {done,value}=await Promise.race([reader.read(),timeout]);
+      if (done) return true;
+      if (value.byteLength!==0) return false;
+    }
+  } catch { return false; }
+  finally {
+    if(timer!==undefined)clearTimeout(timer);
+    void reader.cancel().catch(()=>{});
+    reader.releaseLock();
+  }
+}
+
 export function createNativeBetaGateway(deps: Dependencies = {}) {
   return async (request: Request, env: NativeGatewayEnv): Promise<Response> => {
     const {MOTE_NATIVE_GATEWAY_HOST:host,MOTE_CLOUD_STAGING_GATE:gate,MOTE_NATIVE_QUOTA_KEY:key,
@@ -86,8 +106,11 @@ export function createNativeBetaGateway(deps: Dependencies = {}) {
       const result=await charge(quota,source,deps.quotaDeadlineMs ?? 2000);
       if (result.status===429) {
         const retry=result.headers.get("Retry-After");
-        if (result.body) { void result.body.cancel().catch(()=>{}); return reply(503); }
-        if (!retry || !/^[1-9][0-9]{0,4}$/.test(retry) || Number(retry)>86400) return reply(503);
+        if (!retry || !/^[1-9][0-9]{0,4}$/.test(retry) || Number(retry)>86400) {
+          if(result.body)void result.body.cancel().catch(()=>{});
+          return reply(503);
+        }
+        if(!await emptyQuotaResponse(result,Math.min(500,deps.quotaDeadlineMs ?? 2000)))return reply(503);
         return reply(429,retry);
       }
       if (result.status!==204 || result.body!==null) {
