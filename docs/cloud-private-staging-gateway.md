@@ -34,3 +34,20 @@ Unit tests use signed synthetic JWT and mock service binding (not real Access, W
 ## CI #86 and local service binding acceptance
 
 CI #86: 8/10 jobs passed; Relay and Worker typecheck both failed because generated Workers TextDecoder options require ignoreBOM. Match the existing strict UTF-8 decoder contract. Gateway dry-run and previous Windows E2E passed. New isolated CI-only multi-Worker local harness uses Wrangler's service binding to the real Cloud Worker, a separately scoped test entrypoint that maps loopback to the synthetic canonical HTTPS origin and supplies an ephemeral RSA public JWKS, and real signed JWTs. It verifies missing/wrong audience/expired assertion and route denial, spoofed gate/internal headers, legitimate access, actual 101 upgrade, D1 tenant admission, device auth/heartbeat, command/result, account isolation and offline denial. No external key fetch, real Access, WARP, real TLS at gateway, native Apple login or remote mutation. Only emit CLOUD_GATEWAY_SERVICE_BINDING_PASS after the tests run successfully. The CI fixture must never be deployed or included in a production config. Current CI pending.
+
+
+## Guarded disabled stack upgrade (operator-only)
+
+CI #87 (7582ee2) 10/10 passed, including CLOUD_GATEWAY_SERVICE_BINDING_PASS and Windows local E2E. The original remote backend is still disabled and predates the new cancellation/revocation routes. Never reuse the first-deploy-only script. The new deploy-disabled-private-stack.mjs performs an exact successful CI/checkout/job/marker check, remote D1 schema/ledger and pinned backend deployment/version/DO namespace verification, full account zone route enumeration, both disabled config dry runs, then (only with explicit apply confirmation) updates the backend and creates the disabled gateway. No new D1 migration, no secrets, no DNS, no Access app or settings changes. It checks namespace identity after backend upgrade and refuses to overwrite an existing gateway. Partial apply is not transactional: stop and inspect rather than rerun or blindly roll back. Operator needs Worker script write only for apply, read permissions for Worker settings/deployments/domains, D1 and all account zone routes, plus authenticated gh.
+
+Required local environment (set from the independently checked account and current deployment; do not paste secrets in chat):
+- CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, MOTE_CLOUD_STAGING_DB_ID
+- MOTE_STAGING_D1_CONFIRM=mote-cloud-staging, APPLE_CLIENT_ID=me.yanze.mote.ios
+- MOTE_EXPECTED_STAGING_DEPLOYMENT_ID=8a4c7f72-598b-4586-843f-dffba1ee94fd
+- MOTE_EXPECTED_STAGING_VERSION_ID=fd5707c9-b0c6-4bb7-ad46-61d1216cec64
+- MOTE_EXPECTED_STAGING_DO_ID=dc642ae541be41458f0baa3c009417a3
+- MOTE_PRIVATE_STACK_CONFIRM=UPDATE_DISABLED_BACKEND_AND_CREATE_DISABLED_GATEWAY (only for separately approved apply)
+
+From a clean detached worktree of the exact new successful CI revision: npm ci; npm ci --prefix relay; node cloud/scripts/deploy-disabled-private-stack.mjs <run-id>. Require PRIVATE_STACK_DRY_RUN_PASS. After reviewed authorization only, repeat with --apply. Require PRIVATE_STACK_DISABLED_DEPLOY_PASS and independently check both Workers, active versions, bindings, no ingress, old personal relay unchanged. Do not use the previous CI #87 run ID for the new script commit. No live apply or actual operator dry-run has yet occurred. Offline config check added to CI; actual API response shape and operator permissions may require correction after dry-run.
+
+Access/WARP remains an independently authorized configuration step. Both Workers must remain disabled after this phase. No client origin is enabled.

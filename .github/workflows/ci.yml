@@ -209,6 +209,8 @@ jobs:
         run: |
           node --check cloud/scripts/check-staging-preflight.mjs
           node --check cloud/scripts/deploy-disabled-staging.mjs
+          node --check cloud/scripts/deploy-disabled-private-stack.mjs
+          node cloud/scripts/deploy-disabled-private-stack.mjs --check-config
           node cloud/scripts/check-staging-preflight.mjs
       - name: Bundle staged Cloud Worker without bindings or deployment
         run: npx wrangler deploy --config cloud/wrangler.ci.jsonc --dry-run --outdir dist/cloud
