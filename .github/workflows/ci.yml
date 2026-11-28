@@ -218,6 +218,10 @@ jobs:
         run: npx wrangler deploy --config cloud/wrangler.ci.jsonc --dry-run --outdir dist/cloud
       - name: Bundle private staging gateway without deployment
         run: npx wrangler deploy --config cloud/wrangler.gateway.example.jsonc --dry-run --outdir dist/cloud-gateway
+      - name: Bundle isolated native beta backend and gateway without deployment
+        run: |
+          npx wrangler deploy --config cloud/wrangler.native.ci.jsonc --dry-run --outdir dist/cloud-native
+          npx wrangler deploy --config cloud/wrangler.native-gateway.ci.jsonc --dry-run --outdir dist/cloud-native-gateway
       - name: Verify local Cloud Worker rejects traffic when disabled
         shell: bash
         run: |
