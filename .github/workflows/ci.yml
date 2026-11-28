@@ -256,8 +256,10 @@ jobs:
       - name: Build native iOS simulator app (Debug and Release)
         run: |
           set -euo pipefail
+          xcodebuild -showsdks
+          xcrun simctl list runtimes
           for configuration in Debug Release; do
-            xcodebuild build -project ios/Mote.xcodeproj -scheme MoteIOS -configuration "$configuration" -destination 'generic/platform=iOS Simulator' -derivedDataPath "${RUNNER_TEMP}/MoteIOS-$configuration" CODE_SIGNING_ALLOWED=NO
+            xcodebuild build -project ios/Mote.xcodeproj -scheme MoteIOS -configuration "$configuration" -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "${RUNNER_TEMP}/MoteIOS-$configuration" CODE_SIGNING_ALLOWED=NO
           done
 
   consistency:
