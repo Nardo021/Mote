@@ -110,6 +110,14 @@ test("staging Worker fails closed if not explicitly enabled or gate is invalid",
   const { raw, env, handler, request } = harness();
   try {
     assert.equal((await request("/cloud/v1/health", "GET", undefined, undefined, "invalid")).status, 503);
+    // Same UTF-16 length but different UTF-8 byte length must not throw.
+    assert.equal((await request("/cloud/v1/health", "GET", undefined, undefined,
+      "é" + gate.slice(1))).status, 503);
+    const oversized = await handler(new Request("https://staging.mote.test/cloud/v1/pairings", {
+      method: "POST", headers: { "X-Mote-Staging-Gate": gate },
+      body: JSON.stringify({ padding: "x".repeat(16_384) }),
+    }), env);
+    assert.equal(oversized.status, 400);
     const response = await handler(new Request("https://staging.mote.test/cloud/v1/health", {
       headers: { "X-Mote-Staging-Gate": gate },
     }), { ...env, MOTE_CLOUD_STAGING_ENABLED: "false" });
