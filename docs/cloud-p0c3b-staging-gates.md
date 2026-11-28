@@ -148,3 +148,19 @@ test or D1 REST schema verification with a deployed multi-tenant service.**
 
 Also see [P0C3A live D1 record](cloud-p0c3a-real-d1.md) and
 [P0C2 WebSocket design](cloud-p0c2-realtime.md).
+
+## P0C3D guarded first deployment (2026-11-28)
+
+CI #73 ran the actual local workerd WebSocket flow successfully; Relay/Protocol had one failed regression fixture because the credential hash collided with another seeded device. The fixture now uses an independent random rotation proof. The prior green bundle does not waive the new exact-commit CI gate.
+
+From a clean checkout of the reviewed PR #10 head with Node 22, the pinned Wrangler dependency installed, GitHub CLI authenticated, and the existing operator-local Cloudflare environment above, use:
+
+```sh
+# Replace RUN_ID with a completed successful CI run for this exact HEAD.
+node cloud/scripts/deploy-disabled-staging.mjs RUN_ID
+# Only after the dry-run and isolated-target review pass:
+export MOTE_STAGING_DEPLOY_CONFIRM='mote-cloud-staging'
+node cloud/scripts/deploy-disabled-staging.mjs RUN_ID --apply
+```
+
+The entry point refuses a dirty checkout, mismatched SHA, incomplete/failed CI, existing Staging Worker, unexpected custom domain, unverified D1, modified generated config or noncanonical Apple audience. It does not provision secrets, add routes, enable flags or run remote migrations. The apply path verifies Worker creation, personal Relay timestamp, disabled workers.dev/preview URLs, exact D1/DO/audience bindings and no custom domains. It is a first-deployment-only script, not an update/retry script. A failed post-upload check can mean the Worker exists: inspect the exact target and its routes before taking any further action. The remaining public ingress and signed-device gates are independent.
