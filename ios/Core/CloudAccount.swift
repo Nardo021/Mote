@@ -138,7 +138,7 @@ public final class CloudController: ObservableObject {
     private func note(_ error: Error) async {
         if let cloud = error as? CloudError {
             if cloud == .unauthenticated {
-                await endSession(cloud.localizedDescription ?? "This session has expired or was revoked. Sign in again.")
+                await endSession(cloud.localizedDescription)
                 return
             }
             notice = cloud.localizedDescription

@@ -167,7 +167,7 @@ public final class CloudAPI {
     private let routes: CloudRoutes
     private let session: URLSession
 
-    public init(trustedOrigin: URL) throws {
+    public convenience init(trustedOrigin: URL) throws {
         try self.init(trustedOrigin: trustedOrigin, session: nil)
     }
     init(trustedOrigin: URL, session injected: URLSession?) throws {
