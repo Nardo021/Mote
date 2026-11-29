@@ -42,6 +42,8 @@ internal static class CloudProof
 {
     internal static bool IsUuid(string? value) => value is not null &&
         Regex.IsMatch(value, @"\A[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\z");
+    internal static bool IsPairingStart(string? value) => value is { Length: 43 } &&
+        value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
     internal static bool IsProof(string? value) => value is { Length: >= 32 and <= 128 } &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
     internal static string NewProof() => Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
@@ -55,6 +57,10 @@ internal static class CloudProof
 }
 
 public enum CloudPairingStatus { Pending, Approved, Rejected, Expired, Unavailable }
+
+// LegacyFixture is an explicit test seam for the pre-native pairing body.
+// A native HTTP failure must never construct it or retry through it.
+internal enum CloudPairingContract { Native, LegacyFixture }
 public sealed class CloudPairingException : Exception
 {
     public CloudPairingException(string message) : base(message) { }
@@ -67,7 +73,7 @@ internal sealed record CloudTicket(string TicketId, string ClaimSecret, string V
 }
 internal interface ICloudPairingTransport
 {
-    Task<CloudTicket> CreateAsync(CloudRegistration registration, CancellationToken cancellationToken);
+    Task<CloudTicket> CreateAsync(CloudRegistration registration, string? pairingStart, CancellationToken cancellationToken);
     Task<CloudPairingStatus> PollAsync(string ticketId, string pollSecret, CancellationToken cancellationToken);
     Task<CloudPairingStatus> CancelAsync(string ticketId, string pollSecret, CancellationToken cancellationToken);
 }
@@ -75,31 +81,59 @@ internal interface ICloudPairingTransport
 internal sealed class CloudPairingTransport : ICloudPairingTransport, IDisposable
 {
     private readonly CloudOrigin _origin;
+    private readonly CloudPairingContract _contract;
     private readonly HttpClient _http;
 
     public CloudPairingTransport(CloudOrigin origin) : this(origin, new HttpClientHandler
     {
         AllowAutoRedirect = false,
         UseCookies = false,
-    }) { }
+    }, CloudPairingContract.Native) { }
 
-    // Test handler only. Production owns the configured handler above.
+    // Test handler only. Production owns the configured handler above and stays Native.
     internal CloudPairingTransport(CloudOrigin origin, HttpMessageHandler handler)
+        : this(origin, handler, CloudPairingContract.Native) { }
+
+    internal CloudPairingTransport(CloudOrigin origin, HttpMessageHandler handler, CloudPairingContract contract)
     {
         _origin = origin;
+        _contract = contract;
         _http = new HttpClient(handler);
     }
 
-    public async Task<CloudTicket> CreateAsync(CloudRegistration registration, CancellationToken cancellationToken)
+    public async Task<CloudTicket> CreateAsync(CloudRegistration registration, string? pairingStart, CancellationToken cancellationToken)
     {
-        using var body = await PostAsync(_origin.Create, new
+        object payload;
+        if (_contract == CloudPairingContract.Native)
         {
-            deviceId = registration.DeviceId,
-            deviceName = registration.DeviceName,
-            platform = "windows",
-            deviceCredentialHash = registration.DeviceCredentialHash,
-            pollSecretHash = registration.PollSecretHash,
-        }, 201, cancellationToken).ConfigureAwait(false);
+            if (!CloudProof.IsPairingStart(pairingStart))
+                throw new CloudPairingException("Pairing code must be the 43-character code from your iPhone.");
+            payload = new
+            {
+                deviceId = registration.DeviceId,
+                deviceName = registration.DeviceName,
+                platform = "windows",
+                deviceCredentialHash = registration.DeviceCredentialHash,
+                pollSecretHash = registration.PollSecretHash,
+                pairingStart,
+            };
+        }
+        else if (pairingStart is not null)
+        {
+            throw new CloudPairingException("Legacy fixture cannot submit a native pairing code.");
+        }
+        else
+        {
+            payload = new
+            {
+                deviceId = registration.DeviceId,
+                deviceName = registration.DeviceName,
+                platform = "windows",
+                deviceCredentialHash = registration.DeviceCredentialHash,
+                pollSecretHash = registration.PollSecretHash,
+            };
+        }
+        using var body = await PostAsync(_origin.Create, payload, 201, cancellationToken).ConfigureAwait(false);
         return new CloudTicket(
             StringField(body.RootElement, "ticketId"),
             StringField(body.RootElement, "claimSecret"),
@@ -139,8 +173,13 @@ internal sealed class CloudPairingTransport : ICloudPairingTransport, IDisposabl
         {
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, budget.Token)
                 .ConfigureAwait(false);
-            if ((int)response.StatusCode != expected)
-                throw new CloudPairingException($"Cloud pairing request rejected (HTTP {(int)response.StatusCode}).");
+            var code = (int)response.StatusCode;
+            if (code == 409 && uri == _origin.Create)
+                throw new CloudPairingException("One-time pairing authorization was not accepted.");
+            if (code == 429)
+                throw new CloudPairingException("Cloud pairing is rate limited. Wait before trying again.");
+            if (code != expected)
+                throw new CloudPairingException($"Cloud pairing request rejected (HTTP {code}).");
             const int limit = 4096;
             if (response.Content.Headers.ContentLength > limit) throw InvalidResponse();
             using var stream = await response.Content.ReadAsStreamAsync(budget.Token).ConfigureAwait(false);
@@ -288,7 +327,18 @@ internal sealed class CloudPairingCoordinator
         _transport = transport; _store = store; _clock = clock ?? TimeProvider.System;
     }
 
-    public async Task<CloudPairingDisplay> BeginAsync(string deviceName, CancellationToken cancellationToken = default)
+    public Task<CloudPairingDisplay> BeginAsync(string deviceName, string pairingStart, CancellationToken cancellationToken = default)
+    {
+        if (!CloudProof.IsPairingStart(pairingStart))
+            throw new CloudPairingException("Pairing code must be the 43-character code from your iPhone.");
+        return BeginCore(deviceName, pairingStart, cancellationToken);
+    }
+
+    // Explicit pre-native fixture. Production onboarding never calls this, and a native rejection must not either.
+    internal Task<CloudPairingDisplay> BeginLegacyFixtureAsync(string deviceName, CancellationToken cancellationToken = default) =>
+        BeginCore(deviceName, null, cancellationToken);
+
+    private async Task<CloudPairingDisplay> BeginCore(string deviceName, string? pairingStart, CancellationToken cancellationToken)
     {
         await _mutex.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -301,7 +351,7 @@ internal sealed class CloudPairingCoordinator
             var device = CloudProof.NewProof();
             var poll = CloudProof.NewProof();
             var ticket = await _transport.CreateAsync(new CloudRegistration(
-                id, deviceName, CloudProof.Digest(device), CloudProof.Digest(poll)), cancellationToken).ConfigureAwait(false);
+                id, deviceName, CloudProof.Digest(device), CloudProof.Digest(poll)), pairingStart, cancellationToken).ConfigureAwait(false);
             var now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
             // Allow small server clock skew in the upper bound, never display expired claims.
             if (!CloudProof.IsUuid(ticket.TicketId) || !CloudProof.IsProof(ticket.ClaimSecret) ||

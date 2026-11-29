@@ -25,6 +25,10 @@ public struct CloudDevice: Codable, Identifiable, Equatable {
         self.id = id; self.name = name; self.platform = platform; self.status = status
     }
 }
+public struct PairingStart: Decodable, Equatable {
+    public let pairingStart: String
+    public let expiresAtMs: Int64
+}
 public struct PairingPreview: Decodable, Equatable {
     public let deviceName: String
     public let platform: String
@@ -69,17 +73,20 @@ public enum LockOutcome: String, Decodable, Equatable {
 }
 public enum CloudError: Error, Equatable, LocalizedError {
     case unavailable, invalidOrigin, invalidPairing, unauthenticated, notFound
-    case rejected, invalidResponse, transport
+    case rejected, invalidResponse, transport, betaAdmissionRequired, rateLimited, timedOut
     public var errorDescription: String? {
         switch self {
         case .unavailable: return "Cloud service is not available."
         case .invalidOrigin: return "The service address is invalid."
         case .invalidPairing: return "This is not a valid Mote pairing code."
-        case .unauthenticated: return "Please sign in again."
+        case .unauthenticated: return "This session has expired or was revoked. Sign in again."
         case .notFound: return "This device or pairing is no longer available."
         case .rejected: return "The request was not accepted."
         case .invalidResponse: return "The service returned an unexpected response."
         case .transport: return "Connection failed. Check your network."
+        case .betaAdmissionRequired: return "A valid invitation is required for this Apple account."
+        case .rateLimited: return "Too many requests. Wait and try again. The lock was not retried."
+        case .timedOut: return "The service timed out. The lock was not retried."
         }
     }
 }
@@ -106,6 +113,10 @@ public struct CloudRoutes {
     public func lock(_ id: UUID) -> URL {
         endpoint(["devices", id.uuidString.lowercased(), "commands"])
     }
+    public func pairingStart() -> URL { endpoint(["pairings", "start"]) }
+    public func revoke(_ id: UUID) -> URL {
+        endpoint(["devices", id.uuidString.lowercased(), "revoke"])
+    }
     private func endpoint(_ parts: [String]) -> URL {
         (["cloud", "v1"] + parts).reduce(origin) { $0.appendingPathComponent($1) }
     }
@@ -113,9 +124,13 @@ public struct CloudRoutes {
 public enum CloudResponse {
     public static func lock(status: Int, data: Data) throws -> LockOutcome {
         struct ResultBody: Decodable { let status: LockOutcome }
+        struct ErrorBody: Decodable { let error: String? }
         if status == 401 { throw CloudError.unauthenticated }
         if status == 404 { throw CloudError.notFound }
         if status == 503 { throw CloudError.unavailable }
+        if status == 429, (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error == "rate_limited" {
+            throw CloudError.rateLimited
+        }
         guard let body = try? JSONDecoder().decode(ResultBody.self, from: data) else {
             throw CloudError.invalidResponse
         }
@@ -153,7 +168,14 @@ public final class CloudAPI {
     private let session: URLSession
 
     public init(trustedOrigin: URL) throws {
+        try self.init(trustedOrigin: trustedOrigin, session: nil)
+    }
+    init(trustedOrigin: URL, session injected: URLSession?) throws {
         routes = try CloudRoutes(origin: trustedOrigin)
+        if let injected {
+            session = injected
+            return
+        }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 20
@@ -167,9 +189,14 @@ public final class CloudAPI {
     public func challenge() async throws -> CloudChallenge {
         try await decode(CloudChallenge.self, url: routes.challenge(), method: "POST", expected: 201)
     }
-    public func signIn(identityToken: String, challengeId: String) async throws -> CloudSession {
-        try await decode(CloudSession.self, url: routes.apple(), method: "POST",
-                         body: ["identityToken": identityToken, "challengeId": challengeId], expected: 200)
+    public func signIn(identityToken: String, challengeId: String, invitation: String? = nil) async throws -> CloudSession {
+        var body = ["identityToken": identityToken, "challengeId": challengeId]
+        if let invitation {
+            guard Self.pairingStartToken(invitation) else { throw CloudError.rejected }
+            body["invitation"] = invitation
+        }
+        return try await decode(CloudSession.self, url: routes.apple(), method: "POST",
+                                 body: body, expected: 200)
     }
     public func refresh(token: String) async throws -> CloudRefreshTokens {
         try await decode(CloudRefreshTokens.self, url: routes.refresh(), method: "POST",
@@ -200,24 +227,48 @@ public final class CloudAPI {
                                             body: ["action": "lock"])
         return try CloudResponse.lock(status: status, data: data)
     }
+    public func issuePairingStart(token: String) async throws -> PairingStart {
+        let issued = try await decode(PairingStart.self, url: routes.pairingStart(), method: "POST",
+                                       token: token, expected: 201)
+        guard Self.pairingStartToken(issued.pairingStart), issued.expiresAtMs > 0 else {
+            throw CloudError.invalidResponse
+        }
+        return issued
+    }
+    public func revoke(_ deviceId: UUID, token: String) async throws {
+        let (status, data) = try await send(routes.revoke(deviceId), method: "POST", token: token)
+        try checkStatus(status, data: data, expected: 204)
+    }
     public func logout(token: String) async throws {
-        let (status, _) = try await send(routes.logout(), method: "POST", token: token)
-        try checkStatus(status, expected: 204)
+        let (status, data) = try await send(routes.logout(), method: "POST", token: token)
+        try checkStatus(status, data: data, expected: 204)
+    }
+
+    static func pairingStartToken(_ value: String) -> Bool {
+        value.utf8.count == 43 && value.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) ||
+            (48...57).contains($0) || $0 == 45 || $0 == 95
+        }
     }
 
     private func decode<T: Decodable>(_ type: T.Type, url: URL, method: String,
                                       token: String? = nil, body: [String: String]? = nil,
                                       expected: Int) async throws -> T {
         let (status, data) = try await send(url, method: method, token: token, body: body)
-        try checkStatus(status, expected: expected)
+        try checkStatus(status, data: data, expected: expected)
         do { return try JSONDecoder().decode(type, from: data) }
         catch { throw CloudError.invalidResponse }
     }
-    private func checkStatus(_ status: Int, expected: Int) throws {
+    private struct ErrorBody: Decodable { let error: String? }
+    private func checkStatus(_ status: Int, data: Data, expected: Int) throws {
         guard status != expected else { return }
+        let code = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error
         switch status {
         case 401: throw CloudError.unauthenticated
+        case 403 where code == "beta_admission_required": throw CloudError.betaAdmissionRequired
         case 404: throw CloudError.notFound
+        case 408: throw CloudError.timedOut
+        case 429 where code == "rate_limited": throw CloudError.rateLimited
         case 503: throw CloudError.unavailable
         default: throw CloudError.rejected
         }

@@ -19,6 +19,8 @@ final class CloudContractTests: XCTestCase {
         let id = try XCTUnwrap(UUID(uuidString: "44444444-4444-4444-8444-444444444444"))
         XCTAssertEqual(routes.lock(id).absoluteString, "https://mote.test/cloud/v1/devices/44444444-4444-4444-8444-444444444444/commands")
         XCTAssertEqual(routes.apple().path, "/cloud/v1/auth/apple")
+        XCTAssertEqual(routes.pairingStart().path, "/cloud/v1/pairings/start")
+        XCTAssertEqual(routes.revoke(id).path, "/cloud/v1/devices/44444444-4444-4444-8444-444444444444/revoke")
         for value in ["http://mote.test", "https://evil@mote.test", "https://mote.test/x", "https://mote.test?next=evil"] {
             XCTAssertThrowsError(try CloudRoutes(origin: XCTUnwrap(URL(string: value))))
         }
@@ -28,6 +30,10 @@ final class CloudContractTests: XCTestCase {
         XCTAssertEqual(try CloudResponse.lock(status: 200, data: body("completed")), .completed)
         XCTAssertEqual(try CloudResponse.lock(status: 409, data: body("offline")), .offline)
         XCTAssertEqual(try CloudResponse.lock(status: 504, data: body("timeout")), .timeout)
+        XCTAssertEqual(try CloudResponse.lock(status: 429, data: body("busy")), .busy)
+        XCTAssertThrowsError(try CloudResponse.lock(status: 429, data: Data("{\"error\":\"rate_limited\"}".utf8))) { error in
+            XCTAssertEqual(error as? CloudError, .rateLimited)
+        }
         XCTAssertThrowsError(try CloudResponse.lock(status: 503, data: body("completed")))
         XCTAssertThrowsError(try CloudResponse.lock(status: 409, data: body("completed")))
     }

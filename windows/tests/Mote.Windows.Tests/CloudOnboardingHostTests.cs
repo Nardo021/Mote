@@ -34,7 +34,7 @@ public sealed class CloudOnboardingHostTests : IDisposable
         try
         {
             Assert.True(host.CanCloudPair);
-            var qr = await host.BeginOrResumeCloudPairingAsync("PC");
+            var qr = await host.BeginOrResumeCloudPairingAsync("PC", Start);
             Assert.NotNull(qr);
             Assert.Equal(1, _api.Creates);
             _api.Status = CloudPairingStatus.Approved;
@@ -57,13 +57,13 @@ public sealed class CloudOnboardingHostTests : IDisposable
         Modes.Save(new(DesktopMode.Cloud, false));
         var first = Host();
         await first.StartAsync();
-        var display = await first.BeginOrResumeCloudPairingAsync("PC");
+        var display = await first.BeginOrResumeCloudPairingAsync("PC", Start);
         await first.ShutdownAsync();
         var second = Host();
         await second.StartAsync();
         try
         {
-            var resumed = await second.BeginOrResumeCloudPairingAsync("PC");
+            var resumed = await second.BeginOrResumeCloudPairingAsync("PC", null);
             Assert.True(display == resumed);
             Assert.Equal(1, _api.Creates);
             _api.Status = CloudPairingStatus.Rejected;
@@ -82,7 +82,7 @@ public sealed class CloudOnboardingHostTests : IDisposable
         await host.StartAsync();
         try
         {
-            await host.BeginOrResumeCloudPairingAsync("PC");
+            await host.BeginOrResumeCloudPairingAsync("PC", Start);
             _api.Status = CloudPairingStatus.Approved;
             Assert.Equal(CloudPairingStatus.Approved, await host.ResolveCloudPairingAsync(true));
             Assert.True(host.CloudHasIdentity);
@@ -93,14 +93,40 @@ public sealed class CloudOnboardingHostTests : IDisposable
         finally { await host.ShutdownAsync(); }
     }
 
+    private const string Start = "ppppppppppppppppppppppppppppppppppppppppppp";
+
+    [Fact]
+    public async Task RestartWithAnotherCodeDoesNotSubmitIt()
+    {
+        Modes.Save(new(DesktopMode.Cloud, false));
+        var first = Host();
+        await first.StartAsync();
+        await first.BeginOrResumeCloudPairingAsync("PC", Start);
+        await first.ShutdownAsync();
+        var second = Host();
+        await second.StartAsync();
+        try
+        {
+            var error = await Assert.ThrowsAsync<CloudPairingException>(() =>
+                second.BeginOrResumeCloudPairingAsync("PC", new string('q', 43)));
+            Assert.Contains("was not submitted", error.Message);
+            Assert.Equal(1, _api.Creates);
+            Assert.Equal(Start, _api.Start);
+            Assert.DoesNotContain(new string('q', 43), _memory.Value, StringComparison.Ordinal);
+        }
+        finally { await second.ShutdownAsync(); }
+    }
+
     private sealed class FakePairing : ICloudPairingTransport, IDisposable
     {
         public int Creates { get; private set; }
         public int Cancels { get; private set; }
+        public string? Start { get; private set; }
         public CloudPairingStatus Status { get; set; } = CloudPairingStatus.Pending;
-        public Task<CloudTicket> CreateAsync(CloudRegistration registration, CancellationToken cancellationToken)
+        public Task<CloudTicket> CreateAsync(CloudRegistration registration, string? pairingStart, CancellationToken cancellationToken)
         {
             Creates++;
+            Start = pairingStart;
             const string id = "11111111-1111-4111-8111-111111111111";
             var claim = new string('a', 43);
             return Task.FromResult(new CloudTicket(id, claim, CloudProof.Code(id, claim),

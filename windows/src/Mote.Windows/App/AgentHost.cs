@@ -180,17 +180,31 @@ public sealed class AgentHost
 
     // Every operation is serialized with startup/shutdown. A persisted pending
     // ticket must be resumed or cancelled; never replace it with a new QR.
-    internal async Task<CloudPairingDisplay?> BeginOrResumeCloudPairingAsync(string deviceName)
+    internal async Task<CloudPairingDisplay?> BeginOrResumeCloudPairingAsync(string deviceName, string? pairingStart)
     {
         await _lifecycle.WaitAsync().ConfigureAwait(false);
         try
         {
             RequireCloudPairing();
-            if (_cloudIdentity!.ReadPending() is null && _cloudIdentity.Read() is null)
-                return await _cloudPairing!.BeginAsync(deviceName).ConfigureAwait(false);
-            var display = await _cloudPairing!.ResumeDisplayAsync().ConfigureAwait(false);
-            await AdoptApprovedCloudIdentityAsync().ConfigureAwait(false);
-            return display;
+            var submitted = string.IsNullOrWhiteSpace(pairingStart) ? null : pairingStart.Trim();
+            if (_cloudIdentity!.Read() is not null)
+            {
+                if (submitted is not null)
+                    throw new CloudPairingException("This computer is already paired. The new code was not submitted.");
+                await AdoptApprovedCloudIdentityAsync().ConfigureAwait(false);
+                return null;
+            }
+            if (_cloudIdentity.ReadPending() is not null)
+            {
+                if (submitted is not null)
+                    throw new CloudPairingException("An existing pairing attempt is still active. The new code was not submitted.");
+                var display = await _cloudPairing!.ResumeDisplayAsync().ConfigureAwait(false);
+                await AdoptApprovedCloudIdentityAsync().ConfigureAwait(false);
+                return display;
+            }
+            if (submitted is null)
+                throw new CloudPairingException("Enter the one-time pairing code from your iPhone.");
+            return await _cloudPairing!.BeginAsync(deviceName, submitted).ConfigureAwait(false);
         }
         finally { _lifecycle.Release(); }
     }

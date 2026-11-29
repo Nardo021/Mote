@@ -23,12 +23,14 @@ private final class AppleTestTransport: CloudAppleTransport, CloudSessionTranspo
     var exchanges = 0
     var sentToken: String?
     var sentChallenge: String?
+    var sentInvitation: String?
     var failure: CloudError?
     func challenge() async throws -> CloudChallenge { issued }
-    func signIn(identityToken: String, challengeId: String) async throws -> CloudSession {
+    func signIn(identityToken: String, challengeId: String, invitation: String?) async throws -> CloudSession {
         exchanges += 1
         sentToken = identityToken
         sentChallenge = challengeId
+        sentInvitation = invitation
         if let failure { throw failure }
         return verified
     }
@@ -146,5 +148,29 @@ final class CloudAppleLoginTests: XCTestCase {
         _ = try await login.prepare()
         do { _ = try await login.prepare(); XCTFail("Duplicate challenge accepted") }
         catch { XCTAssertEqual(error as? AppleLoginError, .busy) }
+    }
+    @MainActor
+    func testInvitationIsSubmittedOnceAndNotStored() async throws {
+        let (login, api, store) = fixture()
+        let invite = String(repeating: "i", count: 43)
+        let intent = try await login.prepare()
+        try await login.complete(attemptId: intent.id, returnedState: intent.state,
+                                 identityToken: token, invitation: invite)
+        XCTAssertEqual(api.sentInvitation, invite)
+        XCTAssertEqual(api.exchanges, 1)
+        let saved = String(data: try JSONEncoder().encode(XCTUnwrap(store.session)), encoding: .utf8)
+        XCTAssertFalse(saved?.contains(invite) ?? true)
+    }
+    @MainActor
+    func testShortInvitationNeverReachesTheServer() async throws {
+        let (login, api, store) = fixture()
+        let intent = try await login.prepare()
+        do {
+            try await login.complete(attemptId: intent.id, returnedState: intent.state,
+                                     identityToken: token, invitation: "123456")
+            XCTFail("Short invitation accepted")
+        } catch { XCTAssertEqual(error as? AppleLoginError, .invalidCredential) }
+        XCTAssertEqual(api.exchanges, 0)
+        XCTAssertNil(store.session)
     }
 }

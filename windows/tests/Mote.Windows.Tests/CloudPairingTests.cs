@@ -12,6 +12,7 @@ public class CloudPairingTests
     private static readonly CloudOrigin Origin = new(new Uri("https://cloud.example.test/"));
     private const string Ticket = "11111111-1111-4111-8111-111111111111";
     private static readonly string Claim = new('x', 43);
+    private static readonly string Start = new('p', 43);
 
     [Theory]
     [InlineData("http://cloud.example.test/")]
@@ -38,7 +39,7 @@ public class CloudPairingTests
         var saved = new MemoryStore();
         var store = new CloudIdentityStore(Origin, saved);
         var coordinator = new CloudPairingCoordinator(api, store);
-        var display = await coordinator.BeginAsync("Windows PC");
+        var display = await coordinator.BeginAsync("Windows PC", Start);
         using var qr = JsonDocument.Parse(display.QrPayload);
         var keys = qr.RootElement.EnumerateObject().Select(p => p.Name).Order().ToArray();
         Assert.Equal(new[] { "claimSecret", "ticketId", "type", "version" }, keys);
@@ -52,6 +53,9 @@ public class CloudPairingTests
         Assert.True(api.Registration!.PollSecretHash == CloudProof.Digest(api.PollSecret!));
         Assert.True(api.Registration.DeviceCredentialHash != api.Registration.PollSecretHash);
         Assert.False(display.QrPayload.Contains(api.PollSecret!, StringComparison.Ordinal));
+        Assert.False(display.QrPayload.Contains(Start, StringComparison.Ordinal));
+        Assert.DoesNotContain(Start, saved.Value, StringComparison.Ordinal);
+        Assert.Equal(Start, api.PairingStart);
         api.Status = CloudPairingStatus.Approved;
         Assert.Equal(CloudPairingStatus.Approved, await coordinator.PollAsync());
         var identity = store.Read()!;
@@ -59,7 +63,7 @@ public class CloudPairingTests
         Assert.True(api.Registration.DeviceCredentialHash == CloudProof.Digest(identity.Credential));
         Assert.False(display.QrPayload.Contains(identity.Credential, StringComparison.Ordinal));
         Assert.False(identity.ToString().Contains(identity.Credential, StringComparison.Ordinal));
-        await Assert.ThrowsAsync<CloudPairingException>(() => coordinator.BeginAsync("New PC"));
+        await Assert.ThrowsAsync<CloudPairingException>(() => coordinator.BeginAsync("New PC", Start));
     }
 
     [Fact]
@@ -69,7 +73,7 @@ public class CloudPairingTests
         var saved = new MemoryStore();
         var store = new CloudIdentityStore(Origin, saved);
         var coordinator = new CloudPairingCoordinator(api, store);
-        await coordinator.BeginAsync("PC");
+        await coordinator.BeginAsync("PC", Start);
         saved.Fail = true;
         await Assert.ThrowsAsync<CredentialStoreException>(() => coordinator.PollAsync());
         Assert.NotNull(store.ReadPending());
@@ -85,7 +89,7 @@ public class CloudPairingTests
         var api = new FakeApi();
         var saved = new MemoryStore { Value = "invalid" };
         var coordinator = new CloudPairingCoordinator(api, new CloudIdentityStore(Origin, saved));
-        await Assert.ThrowsAsync<CloudPairingException>(() => coordinator.BeginAsync("PC"));
+        await Assert.ThrowsAsync<CloudPairingException>(() => coordinator.BeginAsync("PC", Start));
         Assert.Null(api.Registration);
         Assert.Equal("invalid", saved.Value);
     }
@@ -95,12 +99,12 @@ public class CloudPairingTests
     {
         var api = new FakeApi();
         var coordinator = new CloudPairingCoordinator(api, new CloudIdentityStore(Origin, new MemoryStore()));
-        await coordinator.BeginAsync("PC");
+        await coordinator.BeginAsync("PC", Start);
         var first = api.Registration!.DeviceId;
-        await Assert.ThrowsAsync<CloudPairingException>(() => coordinator.BeginAsync("PC"));
+        await Assert.ThrowsAsync<CloudPairingException>(() => coordinator.BeginAsync("PC", Start));
         api.Status = CloudPairingStatus.Expired;
         Assert.Equal(CloudPairingStatus.Expired, await coordinator.PollAsync());
-        await coordinator.BeginAsync("PC");
+        await coordinator.BeginAsync("PC", Start);
         Assert.NotEqual(first, api.Registration!.DeviceId);
     }
 
@@ -110,7 +114,7 @@ public class CloudPairingTests
         var api = new FakeApi { InvalidCode = true };
         var saved = new MemoryStore();
         var coordinator = new CloudPairingCoordinator(api, new CloudIdentityStore(Origin, saved));
-        await Assert.ThrowsAsync<CloudPairingException>(() => coordinator.BeginAsync("PC"));
+        await Assert.ThrowsAsync<CloudPairingException>(() => coordinator.BeginAsync("PC", Start));
         Assert.Null(saved.Value);
     }
 
@@ -121,7 +125,7 @@ public class CloudPairingTests
         using var transport = new CloudPairingTransport(Origin, handler);
         var hash = new string('a', 64);
         var pollHash = new string('b', 64);
-        var ticket = await transport.CreateAsync(new CloudRegistration(Ticket, "PC", hash, pollHash), default);
+        var ticket = await transport.CreateAsync(new CloudRegistration(Ticket, "PC", hash, pollHash), Start, default);
         Assert.Equal(Ticket, ticket.TicketId);
         Assert.Equal(CloudPairingStatus.Approved, await transport.PollAsync(Ticket, Claim, default));
         Assert.Equal("/cloud/v1/pairings", handler.Paths[0]);
@@ -130,6 +134,8 @@ public class CloudPairingTests
         Assert.Equal("windows", registration.RootElement.GetProperty("platform").GetString());
         Assert.True(registration.RootElement.GetProperty("deviceCredentialHash").GetString() == hash);
         Assert.True(registration.RootElement.GetProperty("pollSecretHash").GetString() == pollHash);
+        Assert.Equal(Start, registration.RootElement.GetProperty("pairingStart").GetString());
+        Assert.DoesNotContain(Start, ticket.ToString(), StringComparison.Ordinal);
         using var status = JsonDocument.Parse(handler.Bodies[1]);
         Assert.Single(status.RootElement.EnumerateObject());
         Assert.True(status.RootElement.GetProperty("pollSecret").GetString() == Claim);
@@ -143,7 +149,7 @@ public class CloudPairingTests
     {
         using var transport = new CloudPairingTransport(Origin, new FakeHandler { ForceStatus = status });
         await Assert.ThrowsAsync<CloudPairingException>(() => transport.CreateAsync(
-            new CloudRegistration(Ticket, "PC", new string('a', 64), new string('b', 64)), default));
+            new CloudRegistration(Ticket, "PC", new string('a', 64), new string('b', 64)), Start, default));
     }
 
     [Fact]
@@ -151,7 +157,7 @@ public class CloudPairingTests
     {
         var saved = new MemoryStore { Fail = true };
         var coordinator = new CloudPairingCoordinator(new FakeApi(), new CloudIdentityStore(Origin, saved));
-        await Assert.ThrowsAsync<CredentialStoreException>(() => coordinator.BeginAsync("PC"));
+        await Assert.ThrowsAsync<CredentialStoreException>(() => coordinator.BeginAsync("PC", Start));
         Assert.Null(saved.Value);
     }
 
@@ -161,7 +167,7 @@ public class CloudPairingTests
         var saved = new MemoryStore();
         var api = new FakeApi();
         var first = new CloudPairingCoordinator(api, new CloudIdentityStore(Origin, saved));
-        await first.BeginAsync("PC");
+        await first.BeginAsync("PC", Start);
         var id = api.Registration!.DeviceId;
         api.Status = CloudPairingStatus.Approved;
         var store = new CloudIdentityStore(Origin, saved);
@@ -177,7 +183,7 @@ public class CloudPairingTests
         var api = new FakeApi();
         var saved = new MemoryStore();
         var first = new CloudPairingCoordinator(api, new CloudIdentityStore(Origin, saved));
-        var display = await first.BeginAsync("PC");
+        var display = await first.BeginAsync("PC", Start);
         var second = new CloudPairingCoordinator(api, new CloudIdentityStore(Origin, saved));
         Assert.True(display == await second.ResumeDisplayAsync());
         Assert.NotNull(api.PollSecret);
@@ -191,10 +197,60 @@ public class CloudPairingTests
         var api = new FakeApi { Status = result };
         var store = new CloudIdentityStore(Origin, new MemoryStore());
         var coordinator = new CloudPairingCoordinator(api, store);
-        await coordinator.BeginAsync("PC");
+        await coordinator.BeginAsync("PC", Start);
         Assert.Equal(result, await coordinator.CancelAsync());
         Assert.Null(store.ReadPending());
         Assert.Equal(result == CloudPairingStatus.Approved, store.Read() is not null);
+    }
+
+    [Fact]
+    public async Task ShortCodeIsRejectedAndNativeFailureDoesNotUseLegacyFixture()
+    {
+        var handler = new FakeHandler();
+        using var transport = new CloudPairingTransport(Origin, handler);
+        var registration = new CloudRegistration(Ticket, "PC", new string('a', 64), new string('b', 64));
+        var rejected = await Assert.ThrowsAsync<CloudPairingException>(() => transport.CreateAsync(registration, "123456", default));
+        Assert.Contains("43-character", rejected.Message);
+        Assert.Empty(handler.Paths);
+        handler.ForceStatus = 409;
+        var unavailable = await Assert.ThrowsAsync<CloudPairingException>(() => transport.CreateAsync(registration, Start, default));
+        Assert.Equal("One-time pairing authorization was not accepted.", unavailable.Message);
+        Assert.DoesNotContain("busy", unavailable.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(handler.Paths);
+        handler.ForceStatus = 429;
+        var limited = await Assert.ThrowsAsync<CloudPairingException>(() => transport.CreateAsync(registration, Start, default));
+        Assert.Contains("rate limited", limited.Message);
+        Assert.DoesNotContain("busy", limited.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(2, handler.Paths.Count);
+    }
+
+    [Fact]
+    public async Task LegacyFixtureOmitsPairingStartAndRejectsANativeCode()
+    {
+        var handler = new FakeHandler();
+        using var transport = new CloudPairingTransport(Origin, handler, CloudPairingContract.LegacyFixture);
+        var registration = new CloudRegistration(Ticket, "PC", new string('a', 64), new string('b', 64));
+        await transport.CreateAsync(registration, null, default);
+        using var body = JsonDocument.Parse(handler.Bodies[0]);
+        Assert.False(body.RootElement.TryGetProperty("pairingStart", out _));
+        await Assert.ThrowsAsync<CloudPairingException>(() => transport.CreateAsync(registration, Start, default));
+        Assert.Single(handler.Paths);
+    }
+
+    [Fact]
+    public async Task DuplicateSubmitDoesNotSendAnotherCode()
+    {
+        var api = new FakeApi();
+        var saved = new MemoryStore();
+        var coordinator = new CloudPairingCoordinator(api, new CloudIdentityStore(Origin, saved));
+        await coordinator.BeginAsync("PC", Start);
+        var second = new string('q', 43);
+        var error = await Assert.ThrowsAsync<CloudPairingException>(() => coordinator.BeginAsync("PC", second));
+        Assert.Equal("Cloud pairing already exists.", error.Message);
+        Assert.DoesNotContain(second, error.Message, StringComparison.Ordinal);
+        Assert.Equal(Start, api.PairingStart);
+        Assert.DoesNotContain(second, saved.Value, StringComparison.Ordinal);
+        Assert.DoesNotContain(Start, saved.Value, StringComparison.Ordinal);
     }
 
     private sealed class MemoryStore : ICredentialStore
@@ -215,9 +271,11 @@ public class CloudPairingTests
         public string? PollSecret { get; private set; }
         public CloudPairingStatus Status { get; set; }
         public bool InvalidCode { get; set; }
-        public Task<CloudTicket> CreateAsync(CloudRegistration registration, CancellationToken cancellationToken)
+        public string? PairingStart { get; private set; }
+        public Task<CloudTicket> CreateAsync(CloudRegistration registration, string? pairingStart, CancellationToken cancellationToken)
         {
             Registration = registration;
+            PairingStart = pairingStart;
             return Task.FromResult(new CloudTicket(Ticket, Claim, InvalidCode ? "bad" : CloudProof.Code(Ticket, Claim),
                 DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 300_000));
         }

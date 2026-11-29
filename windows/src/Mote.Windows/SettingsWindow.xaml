@@ -69,6 +69,13 @@
         <Button Content="{Binding ConnectionButton}" Click="OnConnect"
                 IsEnabled="{Binding CanCloudConnect}" Padding="12,6" Margin="0,12,0,0" HorizontalAlignment="Left" />
         <TextBlock Style="{StaticResource Section}" Text="PAIR WITH IPHONE" />
+        <TextBlock Text="Pairing code from iPhone" />
+        <TextBox Style="{StaticResource Field}"
+                 Text="{Binding PairingStartText, UpdateSourceTrigger=PropertyChanged}"
+                 FontFamily="Consolas"
+                 AutomationProperties.Name="Pairing code from iPhone" />
+        <TextBlock Text="Type the one-time code shown on your iPhone. It is not saved, shortened, or placed in a link."
+                   TextWrapping="Wrap" Foreground="#666666" Margin="0,0,0,8" />
         <StackPanel Orientation="Horizontal">
           <Button Content="Start / resume pairing" IsEnabled="{Binding CanCloudPair}" Click="OnCloudPair" Padding="10,6" Margin="0,0,8,0" />
           <Button Content="Cancel pairing" IsEnabled="{Binding CanCloudPair}" Click="OnCloudCancel" Padding="10,6" />

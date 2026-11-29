@@ -44,7 +44,7 @@ public sealed class CloudWorkerdEndToEndTests
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = timeout.Token;
-        using var transport = new CloudPairingTransport(origin, Handler());
+        using var transport = new CloudPairingTransport(origin, Handler(), CloudPairingContract.LegacyFixture);
         using var http = new HttpClient(Handler()) { BaseAddress = origin.Uri };
         async Task<HttpResponseMessage> Post(string path, string session, object? body = null)
         {
@@ -59,12 +59,12 @@ public sealed class CloudWorkerdEndToEndTests
         {
             var store = new CloudIdentityStore(origin, credentials);
             var pairing = new CloudPairingCoordinator(transport, store);
-            var first = await pairing.BeginAsync("CI Windows", token);
+            var first = await pairing.BeginLegacyFixtureAsync("CI Windows", token);
             Assert.NotNull(first);
             Assert.Equal(CloudPairingStatus.Rejected, await pairing.CancelAsync(token));
             Assert.Null(store.ReadPending());
 
-            var display = await pairing.BeginAsync("CI Windows", token);
+            var display = await pairing.BeginLegacyFixtureAsync("CI Windows", token);
             using var qr = JsonDocument.Parse(display.QrPayload);
             var ticket = qr.RootElement.GetProperty("ticketId").GetString()!;
             var claim = qr.RootElement.GetProperty("claimSecret").GetString()!;

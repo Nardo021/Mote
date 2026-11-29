@@ -2,7 +2,9 @@
 
 ## Current evidence
 
-PR #12 stays draft, based on PR #11 head 207dfbd. CI 46145840747 (NB3C) full 10/10, Relay 200/200, CLI 4/4, both candidate bundles. NB3D-R1 CI 46147493487 emitted NATIVE_BETA_LOCAL_FLOW_PASS (actual local D1/DO/service-binding 101, synthetic Apple and lock result). Quota marker absent: assertion "Source limit must deny"; do not assume a cause without status distribution and window evidence. No remote changes; disabled CI #88 stack is historical deployed baseline. No physical lock or real Apple/edge proof.
+mote-v2 is 18a0fba5d8807749d9c9077e9e8c2ab0aafa6aaa, tree b974d77ffa0b2899cf3ab3ab22c65e9273c2e1b2. M1 is consolidated there. Push CI 46254307798 completed 10/10 on that SHA, including the native Linux workerd markers. The sentence that PR #12 stayed draft at 207dfbd is historical. main remains c5df1da and is not merged. Migration 0004, Native Gateway enablement, a real client origin, and deployment remain unauthorized.
+
+M2 native client contract is local on `feature/mote-m2-native-clients` and is not pushed. See `docs/cloud-native-client-m2.md`. This edit does not record a new CI run. macOS/Xcode and native Linux workerd are not claimed from a Windows host.
 
 ## Four delivery milestones (old phase IDs remain evidence references)
 
@@ -17,4 +19,4 @@ Develop in meaningful batches, not one phase per function. Local/Cursor tests an
 
 Historical sample CI 46145840747: 10.92 unweighted job minutes, retained jobs 1.17, estimated 89% raw runner-time reduction per eligible iteration (not billing; runtime varies, new tests add time). No cancellation of completed runs or change to past evidence. Actual savings require scoped run job logs.
 
-M1 next: diagnose quota outcome distribution (200/429/503 and window bounds) rather than weaken assertions; combine fixes with remaining M1 work where coherent. No more full-platform run per tiny server-side fix.
+M2 next: review the local client branch, then one authorized PR to mote-v2 and full CI. Do not treat a document edit as CI evidence. Remote migration, deployment, a real origin, and ruleset changes stay blocked. The M1 quota diagnosis described here is historical and was closed before the mote-v2 fast-forward.

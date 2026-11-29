@@ -9,7 +9,7 @@ Updated 2026-11-28. The previous personal-only iOS design is historical, not the
 - Foundation API contract and typed HTTPS adapter for challenge, Apple identity submission, refresh/logout, devices, pairing preview/approve and lock. Reject redirects, unsafe origins, invalid QR envelope and misleading HTTP command statuses. No automatic command retry. D1 active device status is NOT presence.
 - Secure session lifecycle and origin-scoped, device-only Keychain adapter. Rotation persists both tokens as one item; overlapping operations fail closed; local-only logout is distinct from confirmed remote revocation.
 - Apple login coordinator validates a one-time server challenge, sends the original nonce to AuthenticationServices (the server hashes it), correlates callback state, consumes each attempt before submitting the JWT and only installs a session after server acceptance. Eight isolated tests use fake transport; no real Apple token is fabricated or accepted locally.
-- Native SignInWithAppleButton view supports injected login/session restore/sign-out. Default HomeView has no configured login dependency, so real authentication remains disabled. The injected UI is not a completed device management flow.
+- Native SignInWithAppleButton view supports injected login/session restore/sign-out. Default HomeView has no configured login dependency and no service origin, so real authentication stays disabled until a trusted origin is injected. Debug demo remains a separate local flow and cannot approve a real computer or report a Cloud success.
 - Swift Package tests and Xcode unsigned Debug/Release simulator build in CI. CI #57 passed all 13 then-existing Swift tests and Debug build; Release failed to find a simulator destination before compiling. Explicit simulator SDK selection and runtime diagnostics have been added; a fresh CI result is required.
 - App source does not contain a real service origin, private staging gate, operator secret, or fake Apple identity. Demo UI is unavailable in Release. Real sign-in is intentionally disabled until deployment and Apple identity are verified.
 
@@ -21,6 +21,10 @@ Open `ios/Mote.xcodeproj` in Xcode; select MoteIOS and an iPhone simulator. Debu
 swift test --package-path ios
 xcodebuild build -project ios/Mote.xcodeproj -scheme MoteIOS -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
 ```
+
+## M2 native client contract
+
+Optional 43-character invitation is sent only on `POST /cloud/v1/auth/apple` and is not written to the Keychain. An already admitted member omits it. Authenticated `POST /cloud/v1/pairings/start` returns the 43-character `pairingStart` for the user to type into Windows. The iPhone shows it in memory only: no Keychain, URL, or shortened PIN. Device list, QR preview, confirmation, one lock request, revoke, and logout use the existing Cloud routes. HTTP 429 `error=rate_limited` is not command `status=busy`. A failed lock is not automatically retried. Session refresh, expiry, revocation, and offline stay explicit errors or lock outcomes.
 
 ## Proposed QR contract (coordinate with desktop P2 before finalizing)
 

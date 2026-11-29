@@ -3,7 +3,7 @@ import Foundation
 @MainActor
 public protocol CloudAppleTransport: AnyObject {
     func challenge() async throws -> CloudChallenge
-    func signIn(identityToken: String, challengeId: String) async throws -> CloudSession
+    func signIn(identityToken: String, challengeId: String, invitation: String?) async throws -> CloudSession
 }
 extension CloudAPI: CloudAppleTransport {}
 
@@ -76,8 +76,13 @@ public final class CloudAppleLogin {
         if pending?.intent.id == attemptId { pending = nil }
     }
 
+    public func accessToken() async throws -> String {
+        try await sessions.accessToken()
+    }
+
+    /// `invitation` is sent at most once and is not stored on this object or in the Keychain.
     public func complete(attemptId: UUID, returnedState: String?,
-                         identityToken: Data?) async throws {
+                         identityToken: Data?, invitation: String? = nil) async throws {
         guard !operating else { throw AppleLoginError.busy }
         guard let attempt = pending, attempt.intent.id == attemptId else {
             throw AppleLoginError.staleAttempt
@@ -96,9 +101,13 @@ public final class CloudAppleLogin {
             throw AppleLoginError.invalidCredential
         }
         guard !sessions.hasSession else { throw AppleLoginError.alreadyAuthenticated }
+        if let invitation, !CloudAPI.pairingStartToken(invitation) {
+            throw AppleLoginError.invalidCredential
+        }
         operating = true
         defer { operating = false }
-        let session = try await transport.signIn(identityToken: token, challengeId: attempt.challengeId)
+        let session = try await transport.signIn(identityToken: token, challengeId: attempt.challengeId,
+                                                  invitation: invitation)
         try sessions.install(session)
     }
 

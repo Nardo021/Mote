@@ -89,6 +89,8 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     public bool ShowCloudQr => CloudQr is not null;
     public string CloudVerificationCode => _cloudDisplay?.VerificationCode ?? "";
     public string CloudPairingMessage { get => _cloudPairingMessage; private set => Set(ref _cloudPairingMessage, value); }
+    private string _pairingStartText = "";
+    public string PairingStartText { get => _pairingStartText; set => Set(ref _pairingStartText, value); }
 
     private void UpdateCloudDisplay(CloudPairingDisplay? display)
     {
@@ -112,16 +114,24 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     public async Task BeginCloudPairingAsync()
     {
         if (!_cloudPairingVisible || !CanCloudPair) return;
+        var submitted = PairingStartText.Trim();
+        PairingStartText = "";
         IsBusy = true;
         try
         {
             var name = Environment.MachineName.Trim();
             if (name.Length == 0) name = "Windows";
-            var display = await _host!.BeginOrResumeCloudPairingAsync(name);
+            var display = await _host!.BeginOrResumeCloudPairingAsync(name, submitted.Length == 0 ? null : submitted);
             UpdateCloudDisplay(_cloudPairingVisible ? display : null);
             CloudPairingMessage = _host.CloudHasIdentity ? "Paired." :
                 display is null ? "No active QR. Start again or check pairing status." :
                 "Scan this QR with Mote on your iPhone and compare the six-digit code.";
+        }
+        catch (CloudPairingException error)
+        {
+            if (!error.Message.Contains("was not submitted", StringComparison.Ordinal))
+                UpdateCloudDisplay(null);
+            CloudPairingMessage = error.Message;
         }
         catch (Exception)
         {
