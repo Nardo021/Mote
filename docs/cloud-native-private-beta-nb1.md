@@ -1,0 +1,9 @@
+# Native private beta — NB1 admission data layer (candidate)
+
+2026-11-28. Owner decision: no WARP, no device enrollment, no VPN for Mote testing.
+
+This isolated slice adds a candidate SQLite/D1 migration, repository and Node SQLite regression tests. The invitation row becomes a membership atomically by conditional UPDATE RETURNING. Only digest, bounded timestamps, and Apple subject are stored. Invite lifetime <= 24h; membership absolute expiry <= 30 days from issuance. These are provisional private beta defaults, not public product limits. A subject may redeem once; expiry or revocation cannot be bypassed by another invite. No renewal workflow yet. The repository accepts only a subject from a trusted caller; it does not validate JWTs itself.
+
+The migration is intentionally in cloud/pending-migrations, not the configured migrations directory. Existing 3-entry remote ledger and original deployment scripts are unchanged. No live route calls this repository, and no invitation issuing HTTP endpoint or raw secret is exposed. No schema change has been authorized or applied remotely. Do not use the old deployment script for this migration.
+
+NB2 must integrate the verified Apple challenge/subject, atomic membership/account/session issuance or guarded writes, member expiry/revocation on every session/refresh/device/command admission, and secure operator provisioning. NB3 must add scoped one-time desktop pairing start and binding to admitted account, pre-auth source/global rate limits, revocation/dispatch fences, native gateway route changes and real multi-Worker D1/101 tests. Do not weaken current Access gate or enable new ingress before all required acceptance gates pass. Then prepare a separately approved disabled migration/deployment and Access transition. Existing local tests alone do not establish real D1 race behavior or remote safety.

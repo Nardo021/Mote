@@ -29,6 +29,11 @@ const GB = randomBytes(32).toString("base64url");
 function sha256(raw: string) {
   return createHash("sha256").update(raw, "utf8").digest("hex");
 }
+async function issued(identity: CloudIdentityRepository, accountId: string) {
+  const tokens = await identity.issueSession(accountId, nowMs);
+  assert.ok(tokens);
+  return tokens;
+}
 class Statement implements CloudD1Statement {
   constructor(
     private readonly db: DatabaseSync,
@@ -98,7 +103,7 @@ test("authenticated Protocol v1 device receives owner lock and matching result c
   const { raw, db } = fixture();
   try {
     const identity = new CloudIdentityRepository(db);
-    const tokens = await identity.issueSession(A, nowMs);
+    const tokens = await issued(identity, A);
     const hub = new CloudTenantRealtime(db, A, () => nowMs);
     const device = await socketFor(hub, DA, GA);
     assert.deepEqual(device.last(), { type: "auth_result", version: 1, status: "ok" });
@@ -132,8 +137,8 @@ test("cross-account command and fake credentials never send a device frame", asy
   const { raw, db } = fixture();
   try {
     const identity = new CloudIdentityRepository(db);
-    const b = await identity.issueSession(B, nowMs);
-    const a = await identity.issueSession(A, nowMs);
+    const b = await issued(identity, B);
+    const a = await issued(identity, A);
     const hub = new CloudTenantRealtime(db, A, () => nowMs);
     const fake = await socketFor(hub, DA, GB);
     assert.equal(fake.closed.at(-1)?.code, 4401);
@@ -156,7 +161,7 @@ test("offline commands are never queued, even if a device reconnects later", asy
   const { raw, db } = fixture();
   try {
     const identity = new CloudIdentityRepository(db);
-    const a = await identity.issueSession(A, nowMs);
+    const a = await issued(identity, A);
     const hub = new CloudTenantRealtime(db, A, () => nowMs);
     assert.deepEqual(await hub.command(a.accessToken, DA, "lock"), {
       httpStatus: 409, status: "offline",
@@ -174,7 +179,7 @@ test("a different device cannot forge another device's command result", async ()
   const { raw, db } = fixture();
   try {
     const identity = new CloudIdentityRepository(db);
-    const a = await identity.issueSession(A, nowMs);
+    const a = await issued(identity, A);
     const hub = new CloudTenantRealtime(db, A, () => nowMs);
     const one = await socketFor(hub, DA, GA);
     const two = await socketFor(hub, DA2, GA2);
@@ -200,16 +205,16 @@ test("hibernated socket metadata restores; a revoked device cannot receive more 
   const { raw, db } = fixture();
   try {
     const identity = new CloudIdentityRepository(db);
-    const a = await identity.issueSession(A, nowMs);
+    const a = await issued(identity, A);
     const hub = new CloudTenantRealtime(db, A, () => nowMs);
     const ws = await socketFor(hub, DA, GA);
     const restored = new CloudTenantRealtime(db, A, () => nowMs);
     restored.restore(ws);
     const pending = restored.command(a.accessToken, DA, "lock");
     await flushUntil(() => ws.sent.some(line => JSON.parse(line).type === "command"));
-    const issued = ws.last<{ id: string }>();
+    const commandFrame = ws.last<{ id: string }>();
     await restored.onMessage(ws, JSON.stringify({
-      type: "command_result", version: 1, command_id: issued.id,
+      type: "command_result", version: 1, command_id: commandFrame.id,
       status: "completed", completed_at: nowMs + 300,
     }));
     assert.equal((await pending).status, "completed");
@@ -249,7 +254,7 @@ test("expired command results cannot convert timed-out locks into success", asyn
   let clock = nowMs;
   try {
     const identity = new CloudIdentityRepository(db);
-    const a = await identity.issueSession(A, nowMs);
+    const a = await issued(identity, A);
     const hub = new CloudTenantRealtime(db, A, () => clock);
     const socket = await socketFor(hub, DA, GA);
     const pending = hub.command(a.accessToken, DA, "lock");
@@ -270,8 +275,8 @@ test("gateway authenticates WS before tenant lookup and derives lock tenant from
   const { raw, db } = fixture();
   try {
     const identity = new CloudIdentityRepository(db);
-    const a = await identity.issueSession(A, nowMs);
-    const b = await identity.issueSession(B, nowMs);
+    const a = await issued(identity, A);
+    const b = await issued(identity, B);
     const captured: Array<{ key: string; request: Request; body?: unknown }> = [];
     const namespace = {
       idFromName: (name: string) => name,
@@ -356,7 +361,7 @@ test("stale heartbeat fails closed before the alarm runs", async () => {
   let clock = nowMs;
   try {
     const identity = new CloudIdentityRepository(db);
-    const tokens = await identity.issueSession(A, nowMs);
+    const tokens = await issued(identity, A);
     const hub = new CloudTenantRealtime(db, A, () => clock);
     const socket = await socketFor(hub, DA, GA);
     clock += 90_001;

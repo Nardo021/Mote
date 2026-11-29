@@ -5,20 +5,25 @@
  * A private temporary database and two synthetic account sessions are used.
  */
 import assert from "node:assert/strict";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, generateKeyPairSync, sign } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync, unlinkSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import http from "node:http";
+import https from "node:https";
+import { X509Certificate } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { once } from "node:events";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const config = "cloud/wrangler.integration.ci.jsonc";
 const wrangler = join(root, "node_modules/wrangler/bin/wrangler.js");
 const devVars = join(root, "cloud/.dev.vars");
 const state = mkdtempSync(join(tmpdir(), "mote-cloud-ci-"));
-const port = 8798;
+const gatewayMode = process.argv.includes("--gateway");
+const port = gatewayMode ? 8799 : 8798;
 const base = `http://127.0.0.1:${port}`;
 const gate = randomBytes(32).toString("base64url");
 const internal = randomBytes(32).toString("base64url");
@@ -30,8 +35,26 @@ const A = randomUUID(), B = randomUUID(), DA = randomUUID(), DB = randomUUID();
 const now = Date.now();
 const hash = value => createHash("sha256").update(value).digest("hex");
 let worker;
+let proxy;
+const proxySockets = new Set();
+const windowsClient = process.argv.includes('--windows-client');
+if (gatewayMode && (windowsClient || process.env.CI !== 'true')) throw new Error('Gateway test is restricted to isolated CI');
+if (windowsClient && (process.platform !== 'win32' || process.env.CI !== 'true')) throw new Error('Windows client integration is restricted to a disposable Windows CI runner');
 let createdVars = false;
 let workerOutput = "";
+const gatewayIssuer = "https://mote-local-ci.cloudflareaccess.com";
+const gatewayAud = "a".repeat(64);
+const keyPair = gatewayMode ? generateKeyPairSync("rsa", { modulusLength: 2048 }) : null;
+const gatewayKeys = keyPair ? Buffer.from(JSON.stringify({keys: [{
+  ...keyPair.publicKey.export({format:"jwk"}), kid:"local-ci", alg:"RS256", use:"sig",
+}]})).toString("base64url") : "";
+function accessJwt(changes = {}) {
+  const time = Math.floor(Date.now()/1000);
+  const head = Buffer.from(JSON.stringify({alg:"RS256",typ:"JWT",kid:"local-ci"})).toString("base64url");
+  const body = Buffer.from(JSON.stringify({iss:gatewayIssuer,aud:[gatewayAud],type:"app",
+    sub:"local-ci-tester",iat:time-1,exp:time+600,...changes})).toString("base64url");
+  return head+"."+body+"."+sign("RSA-SHA256",Buffer.from(head+"."+body),keyPair.privateKey).toString("base64url");
+}
 const env = {
   ...process.env,
   CLOUDFLARE_API_TOKEN: "",
@@ -130,7 +153,7 @@ class NativeWs {
   }
   close() { if (!this.closed) {this.socket.write(wsFrame({}, 8)); this.socket.end();} }
 }
-function connect(deviceId, credential, forgedHeaders = false) {
+function connect(deviceId, credential, forgedHeaders = false, assertion = gatewayMode ? accessJwt() : null) {
   return new Promise((resolve, reject) => {
     const req = http.request({
       host: "127.0.0.1", port,
@@ -140,7 +163,8 @@ function connect(deviceId, credential, forgedHeaders = false) {
         Upgrade: "websocket",
         "Sec-WebSocket-Version": "13",
         "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
-        "X-Mote-Staging-Gate": gate,
+        "X-Mote-Staging-Gate": gatewayMode ? "caller-spoof" : gate,
+        ...(assertion ? { "Cf-Access-Jwt-Assertion": assertion } : {}),
         ...(credential ? { Authorization: `Bearer ${credential}` } : {}),
         ...(forgedHeaders ? { "X-Mote-Cloud-Owner": B,
           "X-Mote-Cloud-Internal": "forged-by-desktop" } : {}),
@@ -155,11 +179,12 @@ function connect(deviceId, credential, forgedHeaders = false) {
     req.end();
   });
 }
-async function call(path, { method = "GET", token, body, withGate = true } = {}) {
+async function call(path, { method = "GET", token, body, withGate = true, assertion = gatewayMode ? accessJwt() : null } = {}) {
   const resp = await fetch(base + path, {
     method,
     headers: {
-      ...(withGate ? { "X-Mote-Staging-Gate": gate } : {}),
+      ...(withGate ? { "X-Mote-Staging-Gate": gatewayMode ? "caller-spoof" : gate } : {}),
+      ...(assertion ? { "Cf-Access-Jwt-Assertion": assertion } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(body ? { "Content-Type": "application/json" } : {}),
     },
@@ -178,13 +203,94 @@ async function awaitServer() {
     } catch {/* starting */}
     await new Promise(resolve => setTimeout(resolve, 400));
   }
-  throw new Error("Local workerd failed to become ready: " + workerOutput.slice(-2000));
+  throw new Error(gatewayMode ? "Local gateway/workerd failed to become ready" : "Local workerd failed to become ready: " + workerOutput.slice(-2000));
 }
+// Test-only TLS ingress. The synthetic gate stays in this process. No system
+// trust-store changes, live Cloudflare calls or shared production credentials.
+async function runWindowsClient() {
+  const keyPath = join(state, "loopback-key.pem");
+  const certPath = join(state, "loopback-cert.pem");
+  const gitOpenSsl = "C:\\Program Files\\Git\\usr\\bin\\openssl.exe";
+  const gen = spawnSync(existsSync(gitOpenSsl) ? gitOpenSsl : "openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", keyPath,
+    "-out", certPath, "-days", "1", "-subj", "/CN=127.0.0.1",
+    "-addext", "subjectAltName=IP:127.0.0.1",
+  ], { stdio: "ignore", timeout: 30_000 });
+  if (gen.status !== 0) throw new Error("Loopback certificate generation failed");
+  const cert = readFileSync(certPath);
+  const pin = new X509Certificate(cert).fingerprint256.replaceAll(":", "");
+  function forwardHeaders(req) {
+    const headers = { ...req.headers, host: "127.0.0.1:" + port };
+    delete headers["x-mote-cloud-internal"];
+    delete headers["x-mote-cloud-owner"];
+    headers["x-mote-staging-gate"] = gate;
+    return headers;
+  }
+  function allowed(req) {
+    return typeof req.url === "string" && req.url.startsWith("/cloud/v1/") &&
+      !req.url.includes("?") && !req.url.includes("#") && !req.url.includes("\\");
+  }
+  proxy = https.createServer({ key: readFileSync(keyPath), cert }, (req, res) => {
+    if (!allowed(req)) { res.writeHead(404).end(); return; }
+    const upstream = http.request({ host: "127.0.0.1", port, path: req.url,
+      method: req.method, headers: forwardHeaders(req) }, response => {
+      res.writeHead(response.statusCode, response.headers); response.pipe(res);
+    });
+    upstream.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    req.pipe(upstream);
+  });
+  proxy.on("connection", socket => {
+    proxySockets.add(socket); socket.once("close", () => proxySockets.delete(socket));
+  });
+  proxy.on("upgrade", (req, socket, head) => {
+    if (!allowed(req)) { socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"); return; }
+    const upstream = http.request({ host: "127.0.0.1", port, path: req.url,
+      method: req.method, headers: forwardHeaders(req) });
+    upstream.once("upgrade", (response, peer, initial) => {
+      proxySockets.add(peer); peer.once("close", () => proxySockets.delete(peer));
+      let headers = "HTTP/1.1 101 Switching Protocols\r\n";
+      for (let i = 0; i < response.rawHeaders.length; i += 2)
+        headers += response.rawHeaders[i] + ": " + response.rawHeaders[i + 1] + "\r\n";
+      socket.write(headers + "\r\n");
+      if (initial.length) socket.write(initial);
+      if (head.length) peer.write(head);
+      socket.on("error", () => peer.destroy());
+      peer.on("error", () => socket.destroy());
+      socket.on("close", () => peer.destroy());
+      peer.on("close", () => socket.destroy());
+      socket.pipe(peer); peer.pipe(socket);
+    });
+    upstream.once("response", response => {
+      response.resume();
+      socket.end("HTTP/1.1 " + response.statusCode + " Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    });
+    upstream.once("error", () => socket.destroy());
+    upstream.end();
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const child = spawn("dotnet", [
+    "test", "windows/tests/Mote.Windows.IntegrationTests/Mote.Windows.IntegrationTests.csproj",
+    "--configuration", "Release", "--filter", "FullyQualifiedName~CloudWorkerdEndToEndTests", "--verbosity", "normal",
+    "--results-directory", state, "--logger", "trx;LogFileName=cloud-windows-e2e.trx",
+  ], { cwd: root, env: { ...env, MOTE_CLOUD_E2E_ORIGIN: "https://127.0.0.1:" + proxy.address().port + "/",
+    MOTE_CLOUD_E2E_PIN: pin, MOTE_CLOUD_E2E_OWNER_TOKEN: tokenA, MOTE_CLOUD_E2E_OTHER_TOKEN: tokenB },
+    stdio: "inherit" });
+  const [code] = await once(child, "exit");
+  assert.equal(code, 0, "Windows Cloud integration failed");
+  // dotnet test can exit zero when a filter matches no tests. Require actual
+  // test execution evidence before emitting the success marker.
+  const trx = readFileSync(join(state, "cloud-windows-e2e.trx"), "utf8");
+  assert.match(trx, /<UnitTestResult\b[^>]*testName="[^"]*CloudWorkerdEndToEndTests\.PairApproveAuthenticateLockDisconnectAndRevoke"[^>]*outcome="Passed"/);
+
+  console.log("CLOUD_WINDOWS_WORKER_TLS_PASS: pairing, approved identity, WSS, lock result, offline, revoke");
+}
+
 async function main() {
   if (existsSync(devVars)) {
     throw new Error("Refusing to overwrite any existing .dev.vars");
   }
-  writeFileSync(devVars, `MOTE_CLOUD_STAGING_GATE="${gate}"\nMOTE_CLOUD_INTERNAL_SECRET="${internal}"\n`,
+  writeFileSync(devVars, `MOTE_CLOUD_STAGING_GATE="${gate}"\nMOTE_CLOUD_INTERNAL_SECRET="${internal}"\n` + (gatewayMode ? `MOTE_TEST_JWKS="${gatewayKeys}"\n` : ""),
     { flag: "wx", mode: 0o600 });
   createdVars = true;
   cli(["d1", "migrations", "apply", "CLOUD_DB", "--local", "--config", config, "--persist-to", state]);
@@ -200,7 +306,8 @@ async function main() {
            ('${randomUUID()}','${B}','${hash("refresh-b")}', '${hash(tokenB)}',${now},${now+600000},${now+600000});
   `, { mode: 0o600 });
   cli(["d1", "execute", "CLOUD_DB", "--local", "--config", config, "--persist-to", state, "--file", fixture]);
-  worker = spawn(process.execPath, [wrangler, "dev", "--config", config, "--local",
+  const configArgs = gatewayMode ? ["--config", "cloud/wrangler.gateway.integration.ci.jsonc", "--config", config] : ["--config", config];
+  worker = spawn(process.execPath, [wrangler, "dev", ...configArgs, "--local",
     "--ip", "127.0.0.1", "--port", String(port), "--persist-to", state], {
     cwd: root, env, stdio: ["ignore","pipe","pipe"],
   });
@@ -208,7 +315,18 @@ async function main() {
     stream.on("data", chunk => {workerOutput = (workerOutput + chunk.toString("utf8")).slice(-8000);});
   }
   await awaitServer();
-  assert.equal((await call("/cloud/v1/health", { withGate:false })).status, 503);
+  if (gatewayMode) {
+    assert.equal((await call("/cloud/v1/health", { assertion:null })).status, 403);
+    assert.equal((await call("/cloud/v1/health", { assertion:accessJwt({aud:["b".repeat(64)]}) })).status, 403);
+    assert.equal((await call("/cloud/v1/health", { assertion:accessJwt({exp:Math.floor(Date.now()/1000)-1}) })).status, 403);
+    assert.equal((await call("/cloud/v1/health?proof=ignored")).status, 404);
+    assert.equal((await call("/internal/ws/forbidden")).status, 404);
+    assert.equal((await call("/cloud/v1/health", { withGate:false })).status, 200);
+    await assert.rejects(connect(DA, credentialA, false, null), /WebSocket HTTP 403/);
+    await assert.rejects(connect(DA, credentialA, false, accessJwt({aud:["b".repeat(64)]})), /WebSocket HTTP 403/);
+  } else {
+    assert.equal((await call("/cloud/v1/health", { withGate:false })).status, 503);
+  }
   assert.equal((await call("/cloud/v1/health")).status, 200);
   const listA = await call("/cloud/v1/devices", { token: tokenA });
   const listB = await call("/cloud/v1/devices", { token: tokenB });
@@ -263,12 +381,19 @@ async function main() {
   }
   await new Promise(resolve=>setTimeout(resolve,350));
   assert.equal((await command(tokenA,DA)).status,409,"Disconnected commands must not queue");
-  console.log("CLOUD_WORKER_LOCAL_REALTIME_PASS: D1+DO+WebSocket auth/lock/owner/offline");
+  if (windowsClient) await runWindowsClient();
+  console.log(gatewayMode ? "CLOUD_GATEWAY_SERVICE_BINDING_PASS: signed JWT/denials/real 101/D1+DO/auth/lock/owner/offline" : "CLOUD_WORKER_LOCAL_REALTIME_PASS: D1+DO+WebSocket auth/lock/owner/offline");
 }
 try {await main();}
 catch(error){ console.error("CLOUD_WORKER_LOCAL_REALTIME_FAIL: "+String(error?.message??error));process.exitCode=1; }
 finally{
-  if(worker){worker.kill("SIGTERM");}
+  for (const socket of proxySockets) socket.destroy();
+  if(proxy) proxy.close();
+  if(worker){
+    if (process.platform === "win32" && worker.pid)
+      spawnSync("taskkill", ["/PID", String(worker.pid), "/T", "/F"], { stdio: "ignore", timeout: 15_000 });
+    else worker.kill("SIGTERM");
+  }
   if(createdVars){try{unlinkSync(devVars);}catch{}}
   rmSync(state,{recursive:true,force:true});
 }

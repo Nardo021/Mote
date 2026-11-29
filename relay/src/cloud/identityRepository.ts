@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { hashAppleNonce } from "./appleIdentity.js";
+import { isUuid } from "../utils/ids.js";
 import type { AuthenticatedCloudSession, OwnedCloudDevice } from "./authorization.js";
+import { isolatedClause, legacySchemaMode } from "./legacySchema.js";
 
 type SqlValue = string | number | null;
 
@@ -78,8 +80,32 @@ export class CloudIdentityRepository {
   }
 
   async createOrGetAccount(verifiedAppleSubject: string, nowMs: number): Promise<string | null> {
-    if (verifiedAppleSubject.length === 0 || verifiedAppleSubject.length > 256) {
+    if (verifiedAppleSubject.length === 0 || verifiedAppleSubject.length > 256 ||
+        !Number.isSafeInteger(nowMs) || nowMs <= 0) {
       return null;
+    }
+    const mode = await legacySchemaMode(this.db);
+    if (mode === "isolated") {
+      await this.db.prepare(
+        `INSERT INTO cloud_accounts (id, apple_subject, status, created_at_ms)
+         SELECT ?, ?, 'active', ?
+         WHERE NOT EXISTS (
+           SELECT 1 FROM cloud_beta_invitations b WHERE b.apple_subject = ?
+         )
+         ON CONFLICT(apple_subject) DO NOTHING`,
+      ).bind(randomUUID(), verifiedAppleSubject, nowMs, verifiedAppleSubject).run();
+      const account = await this.db.prepare(
+        `SELECT a.id FROM cloud_accounts a
+         WHERE a.apple_subject = ? AND a.status = 'active'
+           AND NOT EXISTS (
+             SELECT 1 FROM cloud_beta_invitations b WHERE b.apple_subject = a.apple_subject
+           )`,
+      ).bind(verifiedAppleSubject).first<{ id: string }>();
+      return account?.id ?? null;
+    }
+    if (mode !== "pre-native") {
+      const unreachable: never = mode;
+      throw unreachable;
     }
     await this.db.prepare(
       `INSERT INTO cloud_accounts (id, apple_subject, status, created_at_ms)
@@ -91,20 +117,44 @@ export class CloudIdentityRepository {
     return account?.status === "active" ? account.id : null;
   }
 
-  async issueSession(accountId: string, nowMs: number): Promise<CloudSessionTokens> {
+  async issueSession(accountId: string, nowMs: number): Promise<CloudSessionTokens | null> {
+    if (!Number.isSafeInteger(nowMs) || nowMs <= 0) return null;
+    const mode = await legacySchemaMode(this.db);
     const accessToken = randomToken();
     const refreshToken = randomToken();
     const accessExpiresAtMs = nowMs + ACCESS_LIFETIME_MS;
     const refreshExpiresAtMs = nowMs + REFRESH_LIFETIME_MS;
+    const hashes = [
+      randomUUID(), accountId, tokenHash(refreshToken), tokenHash(accessToken),
+      nowMs, refreshExpiresAtMs, accessExpiresAtMs,
+    ] as const;
+    if (mode === "isolated") {
+      const row = await this.db.prepare(
+        `INSERT INTO cloud_sessions
+         (id, account_id, refresh_token_hash, access_token_hash,
+          created_at_ms, expires_at_ms, access_expires_at_ms)
+         SELECT ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM cloud_accounts a
+           WHERE a.id = ? AND a.status = 'active'
+             AND NOT EXISTS (
+               SELECT 1 FROM cloud_beta_invitations b WHERE b.apple_subject = a.apple_subject
+             )
+         )
+         RETURNING id`,
+      ).bind(...hashes, accountId).first<{ id: string }>();
+      return row ? { accessToken, refreshToken, accessExpiresAtMs, refreshExpiresAtMs } : null;
+    }
+    if (mode !== "pre-native") {
+      const unreachable: never = mode;
+      throw unreachable;
+    }
     await this.db.prepare(
       `INSERT INTO cloud_sessions
        (id, account_id, refresh_token_hash, access_token_hash,
         created_at_ms, expires_at_ms, access_expires_at_ms)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(
-      randomUUID(), accountId, tokenHash(refreshToken), tokenHash(accessToken),
-      nowMs, refreshExpiresAtMs, accessExpiresAtMs,
-    ).run();
+    ).bind(...hashes).run();
     return { accessToken, refreshToken, accessExpiresAtMs, refreshExpiresAtMs };
   }
 
@@ -112,6 +162,12 @@ export class CloudIdentityRepository {
     if (!TOKEN_PATTERN.test(rawToken)) {
       return null;
     }
+    const mode = await legacySchemaMode(this.db);
+    const isolated = isolatedClause(mode,  `
+         AND s.beta_invitation_hash IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM cloud_beta_invitations b WHERE b.apple_subject = a.apple_subject
+         )`);
     const row = await this.db.prepare(
       `SELECT s.id AS session_id, s.account_id, s.expires_at_ms,
               s.revoked_at_ms, a.status AS account_status
@@ -119,7 +175,7 @@ export class CloudIdentityRepository {
        JOIN cloud_accounts a ON a.id = s.account_id
        WHERE s.access_token_hash = ? AND s.access_expires_at_ms > ?
          AND s.expires_at_ms > ? AND s.revoked_at_ms IS NULL
-         AND a.status = 'active'`,
+         AND a.status = 'active'${isolated}`,
     ).bind(tokenHash(rawToken), nowMs, nowMs).first<{
       session_id: string; account_id: string; expires_at_ms: number;
       revoked_at_ms: number | null; account_status: "active";
@@ -138,13 +194,20 @@ export class CloudIdentityRepository {
     const accessToken = randomToken();
     const refreshToken = randomToken();
     const accessExpiresAtMs = nowMs + ACCESS_LIFETIME_MS;
+    const mode = await legacySchemaMode(this.db);
+    const isolated = isolatedClause(mode,  `
+         AND beta_invitation_hash IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM cloud_beta_invitations b
+           WHERE b.apple_subject = a.apple_subject
+         )`);
     const result = await this.db.prepare(
       `UPDATE cloud_sessions
        SET refresh_token_hash = ?, access_token_hash = ?, access_expires_at_ms = ?
        WHERE refresh_token_hash = ? AND revoked_at_ms IS NULL AND expires_at_ms > ?
          AND EXISTS (
            SELECT 1 FROM cloud_accounts a
-           WHERE a.id = cloud_sessions.account_id AND a.status = 'active'
+           WHERE a.id = cloud_sessions.account_id AND a.status = 'active'${isolated}
          )`,
     ).bind(
       tokenHash(refreshToken), tokenHash(accessToken), accessExpiresAtMs,
@@ -161,20 +224,74 @@ export class CloudIdentityRepository {
 
   async revokeAccessSession(rawToken: string, nowMs: number): Promise<boolean> {
     if (!TOKEN_PATTERN.test(rawToken)) return false;
+    const mode = await legacySchemaMode(this.db);
+    const isolated = isolatedClause(mode,  `
+         AND beta_invitation_hash IS NULL
+         AND EXISTS (
+           SELECT 1 FROM cloud_accounts a
+           WHERE a.id = cloud_sessions.account_id AND a.status = 'active'
+             AND NOT EXISTS (
+               SELECT 1 FROM cloud_beta_invitations b WHERE b.apple_subject = a.apple_subject
+             )
+         )`);
     const result = await this.db.prepare(
       `UPDATE cloud_sessions SET revoked_at_ms = ?
        WHERE access_token_hash = ? AND revoked_at_ms IS NULL
-         AND access_expires_at_ms > ? AND expires_at_ms > ?`,
+         AND access_expires_at_ms > ? AND expires_at_ms > ?${isolated}`,
     ).bind(nowMs, tokenHash(rawToken), nowMs, nowMs).run();
     return result.meta.changes === 1;
+  }
+
+  /** Owner and still-valid session are checked inside the same D1 write.
+   * Repeated revocation of an owned device is idempotent; never transfer or
+   * delete the row, which would permit reuse of the device ID. */
+  async revokeDevice(rawToken: string, deviceId: string, nowMs: number): Promise<boolean> {
+    if (!TOKEN_PATTERN.test(rawToken) || !isUuid(deviceId) ||
+        !Number.isSafeInteger(nowMs) || nowMs <= 0) return false;
+    const mode = await legacySchemaMode(this.db);
+    const isolated = isolatedClause(mode,  `
+           AND s.beta_invitation_hash IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM cloud_beta_invitations b WHERE b.apple_subject = a.apple_subject
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM cloud_pairing_tickets t
+             WHERE t.device_id = cloud_devices.id AND t.beta_start_hash IS NOT NULL
+           )`);
+    const row = await this.db.prepare(
+      `UPDATE cloud_devices
+       SET status = 'revoked',
+           updated_at_ms = CASE WHEN status = 'active' THEN MAX(updated_at_ms, ?) ELSE updated_at_ms END
+       WHERE id = ? AND EXISTS (
+         SELECT 1 FROM cloud_sessions s
+         JOIN cloud_accounts a ON a.id = s.account_id
+         WHERE s.account_id = cloud_devices.owner_account_id
+           AND s.access_token_hash = ? AND s.access_expires_at_ms > ?
+           AND s.expires_at_ms > ? AND s.revoked_at_ms IS NULL AND a.status = 'active'${isolated}
+       )
+       RETURNING id`,
+    ).bind(nowMs, deviceId, tokenHash(rawToken), nowMs, nowMs).first<{ id: string }>();
+    return row?.id === deviceId;
   }
 
   async listActiveDevices(ownerAccountId: string): Promise<ReadonlyArray<
     Pick<OwnedCloudDevice, "id" | "status"> & { name: string; platform: "macos" | "windows" }
   >> {
+    const mode = await legacySchemaMode(this.db);
+    const isolated = isolatedClause(mode,  `
+         AND NOT EXISTS (
+           SELECT 1 FROM cloud_pairing_tickets t
+           WHERE t.device_id = d.id AND t.beta_start_hash IS NOT NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM cloud_accounts a
+           JOIN cloud_beta_invitations b ON b.apple_subject = a.apple_subject
+           WHERE a.id = d.owner_account_id
+         )`);
     const rows = await this.db.prepare(
-      `SELECT id, name, platform, status FROM cloud_devices
-       WHERE owner_account_id = ? AND status = 'active' ORDER BY created_at_ms DESC`,
+      `SELECT d.id, d.name, d.platform, d.status FROM cloud_devices d
+       WHERE d.owner_account_id = ? AND d.status = 'active'${isolated}
+       ORDER BY d.created_at_ms DESC`,
     ).bind(ownerAccountId).all<{
       id: string; name: string; platform: "macos" | "windows"; status: "active";
     }>();
@@ -183,8 +300,19 @@ export class CloudIdentityRepository {
 
   /** Only for future authenticated command routing; never returns secret hashes. */
   async getActiveDevice(deviceId: string): Promise<OwnedCloudDevice | null> {
+    const mode = await legacySchemaMode(this.db);
+    const isolated = isolatedClause(mode,  `
+         AND NOT EXISTS (
+           SELECT 1 FROM cloud_pairing_tickets t
+           WHERE t.device_id = d.id AND t.beta_start_hash IS NOT NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM cloud_accounts a
+           JOIN cloud_beta_invitations b ON b.apple_subject = a.apple_subject
+           WHERE a.id = d.owner_account_id
+         )`);
     const row = await this.db.prepare(
-      "SELECT id, owner_account_id, status FROM cloud_devices WHERE id = ?",
+      `SELECT d.id, d.owner_account_id, d.status FROM cloud_devices d WHERE d.id = ?${isolated}`,
     ).bind(deviceId).first<{
       id: string; owner_account_id: string; status: "active" | "revoked";
     }>();

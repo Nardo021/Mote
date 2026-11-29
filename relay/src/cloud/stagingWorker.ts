@@ -7,8 +7,11 @@ import {
   type AppleJwks,
 } from "./appleIdentity.js";
 import { CloudIdentityRepository, type CloudD1Database } from "./identityRepository.js";
+import { LegacySchemaError, legacySchemaMode } from "./legacySchema.js";
 import { CloudPairingRepository } from "./pairingRepository.js";
-import { authorizeCloudCommandAdmission, authorizeCloudDeviceAdmission, cloudTenantObjectKey } from "./tenantAdmission.js";
+import { NativeBetaIdentityRepository } from "./nativeBetaIdentity.js";
+import { authorizeCloudCommandAdmission, authorizeCloudDeviceAdmission, cloudTenantObjectKey, authorizeNativeCloudDeviceAdmission, authorizeNativeCloudCommandAdmission, listNativeDevices, revokeNativeDevice } from "./tenantAdmission.js";
+import { NativeBetaPairingRepository } from "./nativeBetaPairing.js";
 
 /**
  * Entirely separate staging-only Worker entrypoint. The original self-hosted
@@ -32,7 +35,25 @@ export type CloudStagingEnv = Readonly<{
 type HandlerDependencies = Readonly<{
   jwks?: () => Promise<AppleJwks>;
   now?: () => number;
+  /** Wall-clock budget for reading a request body, including a stalled stream. */
+  bodyDeadlineMs?: number;
+  /** Candidate identity-only harness; never selected by a deployed env/header. */
+  nativeBetaIdentityOnly?: true;
+  /** Explicit candidate entrypoint only; never selected by request or env. */
+  nativeBetaFull?: true;
 }>;
+
+const BODY_MAX_BYTES = 16_384;
+const BODY_DEADLINE_MS = 5_000;
+
+class RequestBoundaryError extends Error {
+  readonly status: 400 | 408;
+  constructor(status: 400 | 408) {
+    super(status === 408 ? "request_timeout" : "invalid_request");
+    this.name = "RequestBoundaryError";
+    this.status = status;
+  }
+}
 
 const SECURITY_HEADERS = {
   "Cache-Control": "no-store",
@@ -53,33 +74,67 @@ function gateMatches(provided: string | null, configured: string | undefined): b
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
-  const declared = Number(request.headers.get("Content-Length") ?? 0);
-  if (declared > 16_384) return null;
+async function jsonBody(
+  request: Request,
+  clock: () => number,
+  deadlineMs = BODY_DEADLINE_MS,
+): Promise<Record<string, unknown> | null> {
+  const declared = request.headers.get("Content-Length");
+  if (declared !== null && (!/^\d{1,6}$/.test(declared) || Number(declared) > BODY_MAX_BYTES)) {
+    throw new RequestBoundaryError(400);
+  }
+  if (!Number.isSafeInteger(deadlineMs) || deadlineMs <= 0) throw new RequestBoundaryError(408);
   if (!request.body) return null;
   const reader = request.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
-  let size = 0;
-  let text = "";
+  const started = clock();
+  const deadlineAt = started + deadlineMs;
+  let observed = started;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const remaining = (): number => {
+    const now = clock();
+    if (now > observed) observed = now;
+    return deadlineAt - observed;
+  };
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > 16_384) {
-        await reader.cancel();
-        return null;
-      }
-      text += decoder.decode(value, { stream: true });
+    for (;;) {
+      const left = remaining();
+      if (!Number.isFinite(left) || left <= 0) throw new RequestBoundaryError(408);
+      const pending = reader.read();
+      const arrived = pending.then((value) => ({ kind: "chunk" as const, value }));
+      pending.catch(() => undefined);
+      arrived.catch(() => undefined);
+      const outcome = await Promise.race([
+        arrived,
+        new Promise<{ kind: "timeout" }>((resolve) => {
+          timer = setTimeout(() => resolve({ kind: "timeout" }), left);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+      if (outcome.kind === "timeout" || remaining() <= 0) throw new RequestBoundaryError(408);
+      if (outcome.value.done) break;
+      total += outcome.value.value.byteLength;
+      if (total > BODY_MAX_BYTES) throw new RequestBoundaryError(400);
+      chunks.push(outcome.value.value);
     }
-    text += decoder.decode();
-  } catch {
-    return null;
+  } catch (error) {
+    void reader.cancel().catch(() => undefined);
+    throw error instanceof RequestBoundaryError ? error : new RequestBoundaryError(400);
   } finally {
-    reader.releaseLock();
+    if (timer) clearTimeout(timer);
+    try { reader.releaseLock(); } catch { /* A cancelled read still owns the lock. */ }
+  }
+  if (total === 0) return null;
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
   }
   try {
-    const parsed: unknown = JSON.parse(text);
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes));
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     return parsed as Record<string, unknown>;
   } catch {
@@ -116,56 +171,79 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         !(url.hostname === "127.0.0.1" || url.hostname === "localhost")) {
       return respond(400, { error: "https_required" });
     }
-    const nowMs = (deps.now ?? Date.now)();
+    const clock = deps.now ?? Date.now;
     const repo = new CloudIdentityRepository(env.CLOUD_DB);
     const pairing = new CloudPairingRepository(env.CLOUD_DB);
+    const nativeFull = deps.nativeBetaFull === true;
+    const native = nativeFull || deps.nativeBetaIdentityOnly === true ? new NativeBetaIdentityRepository(env.CLOUD_DB) : null;
+    const nativePairing = nativeFull ? new NativeBetaPairingRepository(env.CLOUD_DB) : null;
 
     try {
+      // Incomplete native mode must never fall through to old pairing, device,
+      // or command paths. This option is only used by the isolated tests.
+      if (native && url.search) return respond(404, { error: "not_found" });
+      if (native && !nativeFull && !((request.method === "GET" && ["/cloud/v1/health", "/cloud/v1/me"].includes(url.pathname)) ||
+        (request.method === "POST" && ["/cloud/v1/auth/challenge", "/cloud/v1/auth/apple",
+          "/cloud/v1/session/refresh", "/cloud/v1/session/logout"].includes(url.pathname)))) {
+        return respond(404, { error: "not_found" });
+      }
       if (url.pathname === "/cloud/v1/health" && request.method === "GET") {
         return respond(200, { service: "mote-cloud", status: "staging" });
       }
 
       if (url.pathname === "/cloud/v1/auth/challenge" && request.method === "POST") {
-        return respond(201, await repo.createChallenge(nowMs));
+        return respond(201, await repo.createChallenge(clock()));
       }
 
       if (url.pathname === "/cloud/v1/auth/apple" && request.method === "POST") {
-        const body = await jsonBody(request);
+        const body = await jsonBody(request, clock, deps.bodyDeadlineMs);
         if (typeof body?.identityToken !== "string" ||
-            typeof body.challengeId !== "string") {
+            typeof body.challengeId !== "string" ||
+            (native && body.invitation !== undefined && typeof body.invitation !== "string")) {
           return respond(400, { error: "invalid_request" });
         }
-        const expectedNonceHash = await repo.pendingChallengeHash(body.challengeId, nowMs);
+        const expectedNonceHash = await repo.pendingChallengeHash(body.challengeId, clock());
         if (!expectedNonceHash) return respond(401, { error: "authentication_failed" });
         const identity = await verifyAppleIdentityToken(
           body.identityToken, await (deps.jwks ?? fetchAppleJwks)(),
-          {
-            audience: env.APPLE_CLIENT_ID,
-            expectedNonceHash,
-            nowSec: Math.floor(nowMs / 1000),
-          },
+          { audience: env.APPLE_CLIENT_ID, expectedNonceHash, now: clock },
         );
-        if (!(await repo.consumeChallenge(body.challengeId, expectedNonceHash, nowMs))) {
+        if (!native) await legacySchemaMode(env.CLOUD_DB);
+        const consumedAt = clock();
+        if (!(await repo.consumeChallenge(body.challengeId, expectedNonceHash, consumedAt))) {
           return respond(401, { error: "authentication_failed" });
         }
-        const accountId = await repo.createOrGetAccount(identity.subject, nowMs);
+        const issuedAt = clock();
+        if (native) {
+          const login = await native.signInVerifiedSubject(identity.subject,
+            typeof body.invitation === "string" ? body.invitation : undefined, issuedAt);
+          return login ? respond(200, login) : respond(403, { error: "beta_admission_required" });
+        }
+        const accountId = await repo.createOrGetAccount(identity.subject, issuedAt);
         if (!accountId) return respond(403, { error: "account_disabled" });
-        return respond(200, { accountId, ...(await repo.issueSession(accountId, nowMs)) });
+        const session = await repo.issueSession(accountId, clock());
+        if (!session) return respond(403, { error: "account_disabled" });
+        return respond(200, { accountId, ...session });
       }
 
       if (url.pathname === "/cloud/v1/session/refresh" && request.method === "POST") {
-        const body = await jsonBody(request);
+        const body = await jsonBody(request, clock, deps.bodyDeadlineMs);
         if (typeof body?.refreshToken !== "string") return respond(400, { error: "invalid_request" });
-        const tokens = await repo.rotateRefresh(body.refreshToken, nowMs);
+        const refreshedAt = clock();
+        const tokens = native ? await native.rotateRefresh(body.refreshToken, refreshedAt) : await repo.rotateRefresh(body.refreshToken, refreshedAt);
         return tokens ? respond(200, tokens) : respond(401, { error: "unauthenticated" });
       }
 
       if (url.pathname === "/cloud/v1/session/logout" && request.method === "POST") {
         const raw = bearerToken(request);
-        if (!raw || !(await repo.authenticateAccess(raw, nowMs))) {
+        if (native) {
+          return raw && await native.revokeAccessSession(raw, clock())
+            ? respond(204, null) : respond(401, { error: "unauthenticated" });
+        }
+        if (!raw || !(await repo.authenticateAccess(raw, clock()))) {
           return respond(401, { error: "unauthenticated" });
         }
-        await repo.revokeAccessSession(raw, nowMs);
+        await repo.revokeAccessSession(raw, clock());
         return respond(204, null);
       }
 
@@ -174,19 +252,27 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         request.method === "GET"
       ) {
         const raw = bearerToken(request);
-        const session = raw ? await repo.authenticateAccess(raw, nowMs) : null;
+        const session = raw ? await (native ?? repo).authenticateAccess(raw, clock()) : null;
         if (!session) return respond(401, { error: "unauthenticated" });
         if (url.pathname === "/cloud/v1/me") {
           return respond(200, { accountId: session.accountId });
         }
-        return respond(200, { devices: await repo.listActiveDevices(session.accountId) });
+        return respond(200, { devices: nativeFull && raw
+          ? await listNativeDevices(env.CLOUD_DB,raw,clock())
+          : await repo.listActiveDevices(session.accountId) });
+      }
+
+      if (nativePairing && url.pathname === "/cloud/v1/pairings/start" && request.method === "POST") {
+        const raw = bearerToken(request);
+        const start = raw ? await nativePairing.issueStart(raw,clock()) : null;
+        return start ? respond(201,start) : respond(401,{error:"unauthenticated"});
       }
 
       // Staging-only pairing. The gate must never ship in user applications.
       // Pairing creation is desktop-internal and subject to pre-public rate-limit
       // work. Proof material is only accepted in request bodies, never URLs.
       if (url.pathname === "/cloud/v1/pairings" && request.method === "POST") {
-        const body = await jsonBody(request);
+        const body = await jsonBody(request, clock, deps.bodyDeadlineMs);
         if (typeof body?.deviceId !== "string" ||
             typeof body.deviceName !== "string" ||
             (body.platform !== "macos" && body.platform !== "windows") ||
@@ -194,36 +280,45 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
             typeof body.pollSecretHash !== "string") {
           return respond(400, { error: "invalid_request" });
         }
-        const created = await pairing.create({
+        const registration = {
           deviceId: body.deviceId,
           deviceName: body.deviceName,
           platform: body.platform,
           deviceCredentialHash: body.deviceCredentialHash,
           pollSecretHash: body.pollSecretHash,
-        }, nowMs);
+        } as const;
+        if (nativePairing && typeof body.pairingStart !== "string") return respond(400,{error:"invalid_request"});
+        const created = nativePairing
+          ? await nativePairing.create(body.pairingStart as string,registration,clock())
+          : await pairing.create(registration,clock());
         return created ? respond(201, created) : respond(409, { error: "pairing_unavailable" });
       }
 
-      const pairingPath = /^\/cloud\/v1\/pairings\/([a-f0-9-]{36})\/(preview|approve|status)$/.exec(url.pathname);
+      const pairingPath = /^\/cloud\/v1\/pairings\/([a-f0-9-]{36})\/(preview|approve|status|cancel)$/.exec(url.pathname);
       if (pairingPath && request.method === "POST") {
         const [, ticketId, operation] = pairingPath;
         if (!ticketId) return respond(404, { error: "not_found" });
-        const body = await jsonBody(request);
-        if (operation === "status") {
+        const body = await jsonBody(request, clock, deps.bodyDeadlineMs);
+        if (operation === "status" || operation === "cancel") {
           if (typeof body?.pollSecret !== "string") {
             return respond(400, { error: "invalid_request" });
           }
-          const status = await pairing.poll(ticketId, body.pollSecret, nowMs);
+          const selected = nativePairing ?? pairing;
+          const status = operation === "cancel"
+            ? await selected.cancel(ticketId, body.pollSecret, clock())
+            : await selected.poll(ticketId, body.pollSecret, clock());
           return status ? respond(200, { status }) : respond(404, { error: "not_found" });
         }
 
         const raw = bearerToken(request);
-        const session = raw ? await repo.authenticateAccess(raw, nowMs) : null;
-        if (!session) return respond(401, { error: "unauthenticated" });
+        const session = raw ? await (native ?? repo).authenticateAccess(raw, clock()) : null;
+        if (!session || !raw) return respond(401, { error: "unauthenticated" });
         if (typeof body?.claimSecret !== "string") {
           return respond(400, { error: "invalid_request" });
         }
-        const preview = await pairing.preview(ticketId, body.claimSecret, nowMs);
+        const preview = nativePairing
+          ? await nativePairing.preview(ticketId,body.claimSecret,raw,clock())
+          : await pairing.preview(ticketId, body.claimSecret, clock());
         if (!preview) return respond(404, { error: "not_found" });
         if (operation === "preview") return respond(200, preview);
 
@@ -231,9 +326,9 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         if (body.confirmedCode !== preview.verificationCode) {
           return respond(400, { error: "confirmation_required" });
         }
-        const approved = await pairing.approve(
-          ticketId, body.claimSecret, session.accountId, nowMs,
-        );
+        const approved = nativePairing
+          ? await nativePairing.approve(ticketId,body.claimSecret,raw,preview.verificationCode,clock())
+          : await pairing.approve(ticketId, body.claimSecret, session.accountId, clock());
         return approved ? respond(200, { status: "approved" }) : respond(409, { error: "pairing_unavailable" });
       }
 
@@ -254,7 +349,9 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         }
         const credential = bearerToken(request);
         if (!credential || url.search) return respond(401, { error: "unauthenticated" });
-        const admission = await authorizeCloudDeviceAdmission(env.CLOUD_DB, deviceId, credential);
+        const admission = nativeFull
+          ? await authorizeNativeCloudDeviceAdmission(env.CLOUD_DB,deviceId,credential,clock())
+          : await authorizeCloudDeviceAdmission(env.CLOUD_DB, deviceId, credential);
         if (!admission) return respond(404, { error: "not_found" });
         const key = cloudTenantObjectKey(admission);
         const stub = env.CLOUD_TENANTS.get(env.CLOUD_TENANTS.idFromName(key));
@@ -273,19 +370,36 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
         return stub.fetch(new Request(forwarded, { headers }));
       }
 
+      // A D1 tombstone is authoritative for future admissions. Existing
+      // sockets are revalidated on frames/dispatch; this does not recall a
+      // command already sent or guarantee instantaneous disconnect.
+      const revokeRoute = /^\/cloud\/v1\/devices\/([a-f0-9-]{36})\/revoke$/.exec(url.pathname);
+      if (revokeRoute && request.method === "POST") {
+        const raw = bearerToken(request);
+        if (!raw || !(await (native ?? repo).authenticateAccess(raw, clock()))) {
+          return respond(401, { error: "unauthenticated" });
+        }
+        if (!revokeRoute[1] || !(nativeFull
+          ? await revokeNativeDevice(env.CLOUD_DB,raw,revokeRoute[1],clock())
+          : await repo.revokeDevice(raw,revokeRoute[1],clock()))) {
+          return respond(404, { error: "not_found" });
+        }
+        return respond(204, null);
+      }
+
       const commandRoute = /^\/cloud\/v1\/devices\/([a-f0-9-]{36})\/commands$/i.exec(url.pathname);
       if (commandRoute && request.method === "POST") {
         const deviceId = commandRoute[1];
         const accessToken = bearerToken(request);
         if (!accessToken) return respond(401, { error: "unauthenticated" });
         if (!deviceId) return respond(404, { error: "not_found" });
-        const body = await jsonBody(request);
+        const body = await jsonBody(request, clock, deps.bodyDeadlineMs);
         if (!body || body.action === undefined) {
           return respond(400, { error: "invalid_request" });
         }
-        const allowed = await authorizeCloudCommandAdmission(
-          env.CLOUD_DB, accessToken, deviceId, body.action, nowMs,
-        );
+        const allowed = nativeFull
+          ? await authorizeNativeCloudCommandAdmission(env.CLOUD_DB,accessToken,deviceId,body.action,clock())
+          : await authorizeCloudCommandAdmission(env.CLOUD_DB, accessToken, deviceId, body.action, clock());
         if (!allowed.allowed) {
           return respond(allowed.status, { error: allowed.reason });
         }
@@ -311,8 +425,14 @@ export function createCloudStagingHandler(deps: HandlerDependencies = {}) {
       // Never delegate Cloud routes to the personal Relay singleton.
       return respond(404, { error: "not_found" });
     } catch (error) {
+      if (error instanceof RequestBoundaryError) {
+        return respond(error.status, { error: error.message });
+      }
       if (error instanceof AppleIdentityError) {
         return respond(401, { error: "authentication_failed" });
+      }
+      if (error instanceof LegacySchemaError) {
+        return respond(503, { error: "service_unavailable" });
       }
       console.error("mote cloud staging request failed", {
         path: url.pathname, errorName: error instanceof Error ? error.name : "unknown",

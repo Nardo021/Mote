@@ -3,7 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import { isUuid } from "../utils/ids.js";
 import type { CloudD1Database } from "./identityRepository.js";
-import { authorizeCloudDeviceAdmission } from "./tenantAdmission.js";
+import { authorizeCloudDeviceAdmission, authorizeNativeCloudDeviceAdmission } from "./tenantAdmission.js";
 import {
   CloudTenantRealtime,
   type CloudRealtimeSocket,
@@ -15,6 +15,9 @@ type TenantEnv = {
 };
 
 const ALARM_INTERVAL_MS = 15_000;
+const NATIVE_MAX_SOCKETS=16;
+const NATIVE_MAX_QUEUED_FRAMES=8;
+const NATIVE_MAX_FRAME_BYTES=8192;
 const OWNER_KEY = "moteCloudTenantOwnerId";
 
 function verifiedInternalRequest(request: Request, secret: string | undefined): boolean {
@@ -42,14 +45,16 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
   #ownerId: string | undefined;
   #realtime: CloudTenantRealtime | undefined;
   #queues = new WeakMap<WebSocket, Promise<void>>();
+  #nativeQueued = new WeakMap<WebSocket, number>();
+  #nativeRejected = new WeakSet<WebSocket>();
 
-  constructor(ctx: DurableObjectState, env: TenantEnv) {
+  constructor(ctx: DurableObjectState, env: TenantEnv, private readonly nativeBeta = false) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       const ownerId = await ctx.storage.get<string>(OWNER_KEY);
       if (ownerId && isUuid(ownerId) && env.CLOUD_DB) {
         this.#ownerId = ownerId;
-        this.#realtime = new CloudTenantRealtime(env.CLOUD_DB, ownerId);
+        this.#realtime = new CloudTenantRealtime(env.CLOUD_DB, ownerId, Date.now, this.nativeBeta);
         for (const socket of ctx.getWebSockets()) {
           this.#realtime.restore(asCloudSocket(socket));
         }
@@ -74,7 +79,7 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
       if (stored !== undefined && stored !== ownerId) return false;
       if (stored === undefined) await this.ctx.storage.put(OWNER_KEY, ownerId);
       this.#ownerId = ownerId;
-      this.#realtime = new CloudTenantRealtime(this.env.CLOUD_DB!, ownerId);
+      this.#realtime = new CloudTenantRealtime(this.env.CLOUD_DB!, ownerId, Date.now, this.nativeBeta);
       return true;
     });
   }
@@ -93,16 +98,24 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
       const deviceId = match[1];
       const authorization = request.headers.get("Authorization");
       const credential = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
-      const admission = await authorizeCloudDeviceAdmission(this.env.CLOUD_DB, deviceId, credential);
+      const admission = this.nativeBeta
+        ? await authorizeNativeCloudDeviceAdmission(this.env.CLOUD_DB,deviceId,credential,Date.now())
+        : await authorizeCloudDeviceAdmission(this.env.CLOUD_DB,deviceId,credential);
       if (!admission || admission.tenantAccountId !== owner ||
           !(await this.bindOwner(owner)) || !this.#realtime) {
         return reply(404, { error: "not_found" });
       }
+      if(this.nativeBeta && this.ctx.getWebSockets().length>=NATIVE_MAX_SOCKETS)return reply(429,{error:"connection_limit"});
       const pair = new WebSocketPair();
       const [client, server] = [pair[0], pair[1]];
       this.ctx.acceptWebSocket(server);
       this.#realtime.accept(asCloudSocket(server), deviceId, credential);
-      await this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
+      const deadline=Date.now()+ALARM_INTERVAL_MS;
+      if(!this.nativeBeta)await this.ctx.storage.setAlarm(deadline);
+      else {
+        const existing=await this.ctx.storage.getAlarm();
+        if(existing===null||existing>deadline)await this.ctx.storage.setAlarm(deadline);
+      }
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -143,6 +156,16 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
       try { ws.close(4401, "invalid_tenant"); } catch { /* ignore */ }
       return;
     }
+    if(this.nativeBeta){
+      if(this.#nativeRejected.has(ws))return;
+      const queued=this.#nativeQueued.get(ws)??0;
+      const bytes=typeof message==="string"?Buffer.byteLength(message,"utf8"):message.byteLength;
+      if(queued>=NATIVE_MAX_QUEUED_FRAMES||bytes>NATIVE_MAX_FRAME_BYTES){
+        this.#nativeRejected.add(ws);
+        this.#realtime.disconnect(asCloudSocket(ws),4408,"frame_backpressure");return;
+      }
+      this.#nativeQueued.set(ws,queued+1);
+    }
     // Serializes frames per device, including the initial asynchronous D1
     // credential check; a heartbeat cannot leap ahead of the auth frame.
     const predecessor = this.#queues.get(ws) ?? Promise.resolve();
@@ -152,7 +175,10 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
     this.#queues.set(ws, current.catch(() => {
       this.#realtime?.disconnect(asCloudSocket(ws), 1011, "validation_failed");
     }));
-    await current.catch(() => undefined);
+    try {await current.catch(() => undefined);}
+    finally {
+      if(this.nativeBeta)this.#nativeQueued.set(ws,Math.max(0,(this.#nativeQueued.get(ws)??1)-1));
+    }
   }
 
   override async webSocketClose(ws: WebSocket): Promise<void> {
@@ -160,9 +186,16 @@ export class MoteCloudTenant extends DurableObject<TenantEnv> {
   }
 
   override async alarm(): Promise<void> {
-    this.#realtime?.sweep(this.ctx.getWebSockets().map(asCloudSocket));
+    const sockets=this.ctx.getWebSockets().map(asCloudSocket);
+    this.#realtime?.sweep(sockets);
+    if (this.nativeBeta) await this.#realtime?.sweepNativeAdmission(sockets);
     if (this.ctx.getWebSockets().length > 0) {
       await this.ctx.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
     }
   }
+}
+
+/** Candidate only. Not exported by the deployed Cloud Worker entrypoint. */
+export class NativeBetaCloudTenant extends MoteCloudTenant {
+  constructor(ctx: DurableObjectState, env: TenantEnv) { super(ctx,env,true); }
 }

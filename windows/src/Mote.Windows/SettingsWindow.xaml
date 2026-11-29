@@ -55,6 +55,34 @@
                  Margin="0,10,0,0"
                  Visibility="{Binding Notice, Converter={StaticResource ShowWhenText}}" />
 
+      <StackPanel Visibility="{Binding ShowMode, Converter={StaticResource ShowWhenTrue}}">
+        <TextBlock Style="{StaticResource Section}" Text="MODE" />
+        <TextBlock FontWeight="SemiBold" Text="{Binding ActiveModeText}" />
+        <TextBlock Margin="0,4,0,4" Text="{Binding NextModeText}" />
+        <TextBlock Text="{Binding CloudModeNote}" TextWrapping="Wrap" Foreground="#666666" />
+        <StackPanel Orientation="Horizontal" Margin="0,8,0,0" IsEnabled="{Binding IsBusy, Converter={StaticResource NotBusy}}">
+          <Button Content="Mote Cloud" IsEnabled="{Binding CanSelectCloud}" Click="OnSelectCloud" Padding="10,6" Margin="0,0,8,0" />
+          <Button Content="Self-host" Click="OnSelectSelfHost" Padding="10,6" />
+        </StackPanel>
+      </StackPanel>
+      <StackPanel Visibility="{Binding ShowCloudPanel, Converter={StaticResource ShowWhenTrue}}">
+        <Button Content="{Binding ConnectionButton}" Click="OnConnect"
+                IsEnabled="{Binding CanCloudConnect}" Padding="12,6" Margin="0,12,0,0" HorizontalAlignment="Left" />
+        <TextBlock Style="{StaticResource Section}" Text="PAIR WITH IPHONE" />
+        <StackPanel Orientation="Horizontal">
+          <Button Content="Start / resume pairing" IsEnabled="{Binding CanCloudPair}" Click="OnCloudPair" Padding="10,6" Margin="0,0,8,0" />
+          <Button Content="Cancel pairing" IsEnabled="{Binding CanCloudPair}" Click="OnCloudCancel" Padding="10,6" />
+        </StackPanel>
+        <TextBlock Text="{Binding CloudPairingMessage}" TextWrapping="Wrap" Margin="0,8,0,0" />
+        <StackPanel Visibility="{Binding ShowCloudQr, Converter={StaticResource ShowWhenTrue}}" Margin="0,12,0,0">
+          <Image Source="{Binding CloudQr}" Width="264" Height="264" Stretch="Uniform"
+                 RenderOptions.BitmapScalingMode="NearestNeighbor" AutomationProperties.Name="Mote pairing QR code" />
+          <TextBlock Text="{Binding CloudVerificationCode}" HorizontalAlignment="Center" FontSize="28"
+                     FontWeight="SemiBold" FontFamily="Consolas" Margin="0,8,0,0" />
+          <TextBlock Text="Compare this code on your iPhone before approving." TextWrapping="Wrap" HorizontalAlignment="Center" />
+        </StackPanel>
+      </StackPanel>
+      <StackPanel Visibility="{Binding IsSelfHost, Converter={StaticResource ShowWhenTrue}}">
       <TextBlock Style="{StaticResource Section}" Text="CONNECTION" />
       <TextBlock Text="Relay URL" />
       <TextBox x:Name="RelayUrlBox"
@@ -126,6 +154,7 @@
                 Click="OnCancelPairing" />
       </StackPanel>
 
+      </StackPanel>
       <TextBlock Style="{StaticResource Section}" Text="GENERAL" />
       <CheckBox x:Name="LaunchBox"
                 Content="Launch Mote at login"
@@ -138,6 +167,7 @@
                  Text="{Binding LaunchNote}"
                  Visibility="{Binding LaunchNote, Converter={StaticResource ShowWhenText}}" />
 
+      <StackPanel Visibility="{Binding IsSelfHost, Converter={StaticResource ShowWhenTrue}}">
       <TextBlock Style="{StaticResource Section}" Text="ADVANCED" />
       <TextBlock TextWrapping="Wrap"
                  Text="Replacing the credential will not enable a disabled device."
@@ -160,6 +190,7 @@
                 Click="OnSaveCredential" />
       </StackPanel>
       <TextBlock Margin="0,12,0,0" Foreground="#666666" Text="{Binding HeartbeatText, StringFormat=Heartbeat latency: {0}}" />
+      </StackPanel>
       <TextBlock Margin="0,4,0,0" Foreground="#666666" Text="{Binding Version, StringFormat=Version {0}}" />
     </StackPanel>
   </ScrollViewer>

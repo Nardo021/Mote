@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { assessDeploymentEvidence, collectCiEvidence } from "./ci-evidence.mjs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -18,12 +19,6 @@ const template = join(root, "cloud/wrangler.staging.example.jsonc");
 const config = join(root, "cloud/wrangler.staging.jsonc");
 const preflight = join(root, "cloud/scripts/check-staging-preflight.mjs");
 const wrangler = join(root, "node_modules/wrangler/bin/wrangler.js");
-const requiredJobs = new Set([
-  "Relay / Protocol", "Dashboard", "Cloudflare Worker", "macOS", "Windows",
-  "Windows E2E", "Mote Cloud staging / bundle (dry-run)", "iOS / native bootstrap",
-  "Repository consistency", "Windows Release Artifact / Windows release artifact",
-]);
-
 function read(command, args) {
   try {
     return execFileSync(command, args, {
@@ -64,9 +59,14 @@ async function main() {
   assert.equal(run.conclusion, "success", "CI is not green");
   const jobs = JSON.parse(read("gh", ["api", apiPath + "/jobs?filter=latest&per_page=100"]));
   assert.equal(jobs.total_count, jobs.jobs.length, "Unexpected job pagination");
-  assert.ok(jobs.jobs.length === requiredJobs.size &&
-    jobs.jobs.every(j => requiredJobs.has(j.name) && j.status === "completed" && j.conclusion === "success") &&
-    new Set(jobs.jobs.map(j => j.name)).size === requiredJobs.size, "Expected all ten CI jobs to pass");
+  const evidence = await collectCiEvidence({
+    headSha: sha, run, jobs,
+    localScript: readFileSync(fileURLToPath(import.meta.url), "utf8"),
+    scriptPath: "cloud/scripts/deploy-disabled-staging.mjs",
+    read: (args) => read("gh", args),
+  });
+  const verdict = assessDeploymentEvidence(evidence);
+  assert.equal(verdict.ok, true, "Untrusted CI evidence: " + verdict.errors.join("; "));
 
   const cf = async (suffix) => {
     const res = await fetch("https://api.cloudflare.com/client/v4/accounts/" + account + suffix, {

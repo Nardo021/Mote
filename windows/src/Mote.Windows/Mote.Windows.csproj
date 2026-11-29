@@ -34,7 +34,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="QRCoder" Version="1.9.0" />
     <InternalsVisibleTo Include="Mote.Windows.Tests" />
+    <InternalsVisibleTo Include="Mote.Windows.IntegrationTests" />
     <Using Remove="System.Windows.Forms" />
   </ItemGroup>
 

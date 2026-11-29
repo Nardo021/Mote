@@ -98,11 +98,11 @@ public sealed class DesktopSession
 
         Model.ProjectLiveState();
         _tray.Apply(TrayMenuModel.From(
-            _host.Agent.Relay.Phase,
-            _host.Agent.Relay.LastError,
+            Model.CurrentPhase,
+            Model.CurrentError,
             Model.WantsConnection,
             Model.HasCredential,
-            busy: Model.IsBusy || !AcceptingInput));
+            busy: Model.IsBusy || !AcceptingInput || (!Model.IsSelfHost && !Model.CanCloudConnect)));
     }
 
     public async Task QuitAsync()

@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  workflow_dispatch:
   push:
     branches: [main, mote-v2]
 
@@ -31,10 +33,16 @@ jobs:
           npm ci --prefix relay
       - name: Test
         run: npm test --prefix relay
+      - name: Native beta operator provisioning (synthetic only)
+        run: node --test cloud/scripts/issue-private-beta-invitation.test.mjs
+      - name: CI evidence fail-closed rules
+        run: node --test cloud/scripts/ci-evidence.test.mjs
       - name: Typecheck
         run: npm run typecheck --prefix relay
 
   dashboard:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: Dashboard
     runs-on: ubuntu-latest
     steps:
@@ -54,6 +62,8 @@ jobs:
         run: npm run build --prefix dashboard
 
   worker:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: Cloudflare Worker
     runs-on: ubuntu-latest
     env:
@@ -84,6 +94,8 @@ jobs:
         run: npm run worker:dry-run
 
   macos:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: macOS
     runs-on: macos-26
     timeout-minutes: 45
@@ -129,6 +141,8 @@ jobs:
             CODE_SIGNING_ALLOWED=YES
 
   windows:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: Windows
     runs-on: windows-latest
     steps:
@@ -138,7 +152,7 @@ jobs:
           dotnet-version: 10.0.x
       - name: Restore
         working-directory: windows
-        run: dotnet restore Mote.Windows.sln
+        run: dotnet restore Mote.Windows.sln -p:NuGetAuditMode=all -p:NuGetAuditLevel=low
       - name: Build
         working-directory: windows
         run: dotnet build Mote.Windows.sln --configuration Release --no-restore
@@ -148,13 +162,16 @@ jobs:
 
   windows-release:
     name: Windows Release Artifact
-    needs: windows
+    needs: [windows, consistency]
+    if: needs.consistency.outputs.scope == 'full'
     uses: ./.github/workflows/build-windows-release.yml
     with:
       mode: test
       run_tests: false
 
   windows-e2e:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: Windows E2E
     runs-on: windows-latest
     timeout-minutes: 15
@@ -181,7 +198,9 @@ jobs:
       - name: Build Dashboard assets
         run: npm run build --prefix dashboard
       - name: Test
-        run: dotnet test windows/tests/Mote.Windows.IntegrationTests/Mote.Windows.IntegrationTests.csproj --configuration Release --verbosity normal
+        run: dotnet test windows/tests/Mote.Windows.IntegrationTests/Mote.Windows.IntegrationTests.csproj --configuration Release --verbosity normal --filter FullyQualifiedName~RealRelayEndToEndTests
+      - name: Cloud Windows TLS and workerd integration
+        run: node cloud/scripts/test-local-realtime.mjs --windows-client
 
   cloud-staging:
     name: Mote Cloud staging / bundle (dry-run)
@@ -207,9 +226,17 @@ jobs:
         run: |
           node --check cloud/scripts/check-staging-preflight.mjs
           node --check cloud/scripts/deploy-disabled-staging.mjs
+          node --check cloud/scripts/deploy-disabled-private-stack.mjs
+          node cloud/scripts/deploy-disabled-private-stack.mjs --check-config
           node cloud/scripts/check-staging-preflight.mjs
       - name: Bundle staged Cloud Worker without bindings or deployment
         run: npx wrangler deploy --config cloud/wrangler.ci.jsonc --dry-run --outdir dist/cloud
+      - name: Bundle private staging gateway without deployment
+        run: npx wrangler deploy --config cloud/wrangler.gateway.example.jsonc --dry-run --outdir dist/cloud-gateway
+      - name: Bundle isolated native beta backend and gateway without deployment
+        run: |
+          npx wrangler deploy --config cloud/wrangler.native.ci.jsonc --dry-run --outdir dist/cloud-native
+          npx wrangler deploy --config cloud/wrangler.native-gateway.ci.jsonc --dry-run --outdir dist/cloud-native-gateway
       - name: Verify local Cloud Worker rejects traffic when disabled
         shell: bash
         run: |
@@ -240,8 +267,16 @@ jobs:
       - name: Verify local Cloud D1 and Durable Object WebSocket lock flow
         timeout-minutes: 8
         run: node cloud/scripts/test-local-realtime.mjs
+      - name: Verify private gateway actual service binding and WebSocket upgrade
+        timeout-minutes: 8
+        run: node cloud/scripts/test-local-realtime.mjs --gateway
+      - name: Verify native beta real local D1 quota and WebSocket flow
+        timeout-minutes: 8
+        run: node cloud/scripts/test-native-beta-local.mjs
 
   ios:
+    needs: consistency
+    if: needs.consistency.outputs.scope == 'full'
     name: iOS / native bootstrap
     runs-on: macos-26
     timeout-minutes: 25
@@ -267,10 +302,19 @@ jobs:
   consistency:
     name: Repository consistency
     runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Check identities, plans, and workflow boundaries
         run: node scripts/check-repository.mjs
+      - name: Test CI scope fail-closed rules
+        run: node --test scripts/ci-scope.test.mjs
+      - name: Determine CI scope
+        id: scope
+        run: node scripts/ci-scope.mjs

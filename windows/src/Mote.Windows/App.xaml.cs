@@ -1,4 +1,7 @@
 using System.Windows;
+using System.IO;
+using Mote.Windows.Agent;
+using Mote.Windows.Cloud;
 using System.Windows.Threading;
 using Mote.Windows.Actions;
 using Mote.Windows.Networking;
@@ -26,12 +29,26 @@ public partial class App : Application
         }
 
         var settings = new SettingsStore();
-        var host = new AgentHost(
-            settings,
-            new WindowsCredentialStore(),
-            new Win32WorkstationLock(),
-            network: new NetworkMonitor(),
-            power: new PowerMonitor());
+        // A signed application-controlled origin will be supplied only once
+        // the protected ingress is verified. No user-supplied URL or secret.
+        CloudOrigin? trustedOrigin = null;
+        var host = AgentHost.CreateDesktop(
+            new DesktopModeStore(DesktopModeStore.DefaultPath),
+            File.Exists(SettingsStore.DefaultFilePath), trustedOrigin,
+            () => new AgentCoordinator(settings, new WindowsCredentialStore(), new Win32WorkstationLock(),
+                network: new NetworkMonitor(), power: new PowerMonitor()),
+            wantsConnection => trustedOrigin is null ? null : AgentHost.CreateCloudSession(trustedOrigin,
+                new CloudIdentityStore(trustedOrigin), new Win32WorkstationLock(),
+                Environment.MachineName, wantsConnection),
+            cloudNetworkFactory: () => new NetworkMonitor(),
+            cloudPowerFactory: () => new PowerMonitor(),
+            pairingFactory: () =>
+            {
+                var origin = trustedOrigin ?? throw new InvalidOperationException("Cloud origin unavailable.");
+                var store = new CloudIdentityStore(origin);
+                var transport = new CloudPairingTransport(origin);
+                return (store, new CloudPairingCoordinator(transport, store), transport);
+            });
         try
         {
             await host.StartAsync().ConfigureAwait(true);
@@ -45,7 +62,7 @@ public partial class App : Application
         IStartupService startup = launchAvailable
             ? PerUserStartupService.ForCurrentUser(command)
             : new DisabledStartupService();
-        var model = new SettingsViewModel(host.Agent, settings, startup, launchAvailable, AppVersion.Current);
+        var model = new SettingsViewModel(host, settings, startup, launchAvailable, AppVersion.Current);
         var slot = new PresenterSlot();
         var session = new DesktopSession(host, model, new NotifyIconTray(), instance, slot);
         slot.Store(new SettingsWindowPresenter(model, session.RequestCloseSettings));

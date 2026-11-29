@@ -1,4 +1,5 @@
 using System.Text;
+using Mote.Windows.Cloud;
 using Mote.Windows.Platform;
 using Mote.Windows.Protocol;
 using Mote.Windows.Storage;
@@ -12,6 +13,7 @@ namespace Mote.Windows.Networking;
 public sealed class RelayClient
 {
     private readonly Func<IMessageTransport> _transports;
+    private readonly CloudSocketPolicy? _cloud;
     private readonly Func<AppSettings> _settings;
     private readonly Func<string?> _credential;
     private readonly Func<CommandFrame, CommandResultFrame> _process;
@@ -59,6 +61,20 @@ public sealed class RelayClient
         _now = now ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         _appVersion = appVersion ?? AppVersion.Current;
         _log = log;
+    }
+
+    internal RelayClient(
+        CloudSocketPolicy cloud,
+        Func<IMessageTransport> transportFactory,
+        Func<AppSettings> settings,
+        Func<string?> credential,
+        Func<CommandFrame, CommandResultFrame> process,
+        ReconnectPolicy? reconnect = null,
+        IAsyncDelay? delay = null,
+        Func<long>? now = null)
+        : this(transportFactory, settings, credential, process, reconnect, delay, now)
+    {
+        _cloud = cloud;
     }
 
     public ConnectionPhase Phase
@@ -227,6 +243,7 @@ public sealed class RelayClient
         IMessageTransport transport;
         Uri uri;
         string credential;
+        string deviceId;
         CancellationToken sessionToken;
         await _gate.WaitAsync().ConfigureAwait(false);
         try
@@ -285,7 +302,8 @@ public sealed class RelayClient
             _authenticated = false;
             _roundTripMilliseconds = null;
             _phase = isReconnect ? ConnectionPhase.Reconnecting : ConnectionPhase.Connecting;
-            uri = RelayAddress.DeviceWebSocket(baseUri);
+            uri = _cloud?.DeviceUri ?? RelayAddress.DeviceWebSocket(baseUri);
+            deviceId = settings.DeviceId;
             if (uri.Query.Length > 0 || uri.AbsoluteUri.Contains(secret, StringComparison.Ordinal))
             {
                 _connectInFlight = false;
@@ -329,7 +347,7 @@ public sealed class RelayClient
                 _gate.Release();
             }
 
-            var auth = AuthFrame.ForWindows(_settings().DeviceId, credential, _appVersion);
+            var auth = AuthFrame.ForWindows(_cloud is null ? _settings().DeviceId : deviceId, credential, _appVersion);
             var payload = Encoding.UTF8.GetBytes(ProtocolCodec.Encode(auth));
             try
             {
@@ -366,10 +384,22 @@ public sealed class RelayClient
         {
             // This generation was replaced or the caller disconnected.
         }
+        catch (TransportException error) when (_cloud is not null)
+        {
+            if (!await TrySettleTerminalCloseAsync(generation, error.CloseReason).ConfigureAwait(false))
+                await HandleUnexpectedDisconnectAsync(generation).ConfigureAwait(false);
+        }
         catch (Exception)
         {
             Log("Connection attempt failed");
             await HandleUnexpectedDisconnectAsync(generation).ConfigureAwait(false);
+        }
+        finally
+        {
+            // The Cloud connect can complete after a network/power/stop event
+            // detached its transport. Close the late socket, never adopt it.
+            if (_cloud is not null && generation != Generation)
+                await CloseQuietlyAsync(transport).ConfigureAwait(false);
         }
     }
 

@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Windows.Media.Imaging;
+using Mote.Windows.Cloud;
 using System.Runtime.CompilerServices;
 using Mote.Windows.Agent;
 using Mote.Windows.Networking;
@@ -10,7 +12,9 @@ namespace Mote.Windows.Ui;
 
 public sealed class SettingsViewModel : INotifyPropertyChanged
 {
-    private readonly AgentCoordinator _agent;
+    private readonly AgentCoordinator? _agent;
+    private readonly AgentHost? _host;
+    private AgentCoordinator Legacy => _agent ?? throw new InvalidOperationException("Self-host is not active.");
     private readonly SettingsStore _settings;
     private readonly IStartupService _startup;
     private bool _busy;
@@ -54,6 +58,149 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
             : "Launch at login is unavailable while Mote is running under the dotnet host.";
     }
 
+    internal SettingsViewModel(AgentHost host, SettingsStore settings, IStartupService startup,
+        bool launchAtLoginAvailable, string version)
+    {
+        _host = host;
+        _agent = host.ActiveMode == DesktopMode.SelfHost ? host.Agent : null;
+        _settings = settings;
+        _startup = startup;
+        LaunchAtLoginAvailable = launchAtLoginAvailable;
+        Version = version;
+        LaunchNote = launchAtLoginAvailable ? "" :
+            "Launch at login is unavailable while Mote is running under the dotnet host.";
+    }
+
+    public bool ShowMode => _host?.ModeAware == true;
+    public bool IsSelfHost => _host is null || _host.ActiveMode == DesktopMode.SelfHost;
+    public bool ShowCloudPanel => !IsSelfHost;
+    public bool CanSelectCloud => _host?.CloudConfigured == true;
+    public bool CanCloudConnect => _host?.CloudHasIdentity == true;
+    public bool CanCloudPair => _host?.CanCloudPair == true && !IsBusy;
+    private CloudPairingDisplay? _cloudDisplay;
+    private BitmapSource? _cloudQr;
+    private string _cloudPairingMessage = "";
+    private bool _cloudPairingVisible;
+    public BitmapSource? CloudQr
+    {
+        get => _cloudQr;
+        private set { Set(ref _cloudQr, value); PropertyChanged?.Invoke(this, new(nameof(ShowCloudQr))); }
+    }
+    public bool ShowCloudQr => CloudQr is not null;
+    public string CloudVerificationCode => _cloudDisplay?.VerificationCode ?? "";
+    public string CloudPairingMessage { get => _cloudPairingMessage; private set => Set(ref _cloudPairingMessage, value); }
+
+    private void UpdateCloudDisplay(CloudPairingDisplay? display)
+    {
+        _cloudDisplay = display;
+        CloudQr = display is null ? null : CloudQrRenderer.Render(display);
+        PropertyChanged?.Invoke(this, new(nameof(CloudVerificationCode)));
+    }
+
+    private void NotifyCloudControls()
+    {
+        PropertyChanged?.Invoke(this, new(nameof(CanCloudPair)));
+        PropertyChanged?.Invoke(this, new(nameof(CanCloudConnect)));
+    }
+
+    internal void SetCloudPairingVisible(bool visible)
+    {
+        _cloudPairingVisible = visible;
+        if (!visible) UpdateCloudDisplay(null);
+    }
+
+    public async Task BeginCloudPairingAsync()
+    {
+        if (!_cloudPairingVisible || !CanCloudPair) return;
+        IsBusy = true;
+        try
+        {
+            var name = Environment.MachineName.Trim();
+            if (name.Length == 0) name = "Windows";
+            var display = await _host!.BeginOrResumeCloudPairingAsync(name);
+            UpdateCloudDisplay(_cloudPairingVisible ? display : null);
+            CloudPairingMessage = _host.CloudHasIdentity ? "Paired." :
+                display is null ? "No active QR. Start again or check pairing status." :
+                "Scan this QR with Mote on your iPhone and compare the six-digit code.";
+        }
+        catch (Exception)
+        {
+            UpdateCloudDisplay(null);
+            CloudPairingMessage = "Pairing status uncertain. Resume or cancel the saved attempt.";
+        }
+        finally { IsBusy = false; NotifyCloudControls(); ProjectLiveState(); }
+    }
+
+    internal async Task PollCloudPairingAsync()
+    {
+        if (!_cloudPairingVisible || IsBusy || _cloudDisplay is null || !CanCloudPair) return;
+        if (_cloudDisplay.ExpiresAtMs <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+        {
+            UpdateCloudDisplay(null);
+            CloudPairingMessage = "QR expired locally. Checking server status.";
+        }
+        await ResolveCloudPairingAsync(false);
+    }
+
+    public Task CancelCloudPairingAsync() => ResolveCloudPairingAsync(true);
+
+    private async Task ResolveCloudPairingAsync(bool cancel)
+    {
+        if (!CanCloudPair) return;
+        IsBusy = true;
+        try
+        {
+            var status = await _host!.ResolveCloudPairingAsync(cancel);
+            if (status != CloudPairingStatus.Pending) UpdateCloudDisplay(null);
+            CloudPairingMessage = status switch
+            {
+                CloudPairingStatus.Approved => cancel ? "Approved before cancellation. Device remains paired." : "Paired.",
+                CloudPairingStatus.Rejected => cancel ? "Pairing cancelled." : "Pairing rejected.",
+                CloudPairingStatus.Expired => "Pairing expired.",
+                _ => "Waiting for approval.",
+            };
+        }
+        catch (Exception)
+        {
+            UpdateCloudDisplay(null);
+            CloudPairingMessage = "Pairing status uncertain. Resume or cancel the saved attempt.";
+        }
+        finally { IsBusy = false; NotifyCloudControls(); ProjectLiveState(); }
+    }
+    public string ActiveModeText => _host?.ActiveMode switch
+    {
+        DesktopMode.Cloud => "Mote Cloud",
+        DesktopMode.Blocked => "Connection mode needs recovery",
+        _ => "Self-host (Advanced)",
+    };
+    public string NextModeText => _host?.NextMode switch
+    {
+        DesktopMode.Cloud => "Next launch: Mote Cloud",
+        DesktopMode.SelfHost => "Next launch: Self-host",
+        _ => "Select a mode to recover settings",
+    };
+    public string CloudModeNote => CanSelectCloud
+        ? "Mode changes take effect after quitting and reopening Mote."
+        : "Cloud is not available in this build. Self-host remains available.";
+
+    public void SelectMode(bool cloud)
+    {
+        if (_host is null || IsBusy) return;
+        try
+        {
+            _host.SelectNextMode(cloud ? DesktopMode.Cloud : DesktopMode.SelfHost);
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(NextModeText)));
+            Notice = "Mode saved for next launch. Quit and reopen Mote to switch.";
+        }
+        catch (Exception)
+        {
+            Notice = "Connection mode could not be saved.";
+        }
+    }
+
+    internal ConnectionPhase CurrentPhase => _host?.Phase ?? Legacy.Relay.Phase;
+    internal string? CurrentError => _host is not null ? _host.LastError : Legacy.Relay.LastError;
+
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public bool LaunchAtLoginAvailable { get; }
@@ -63,7 +210,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
     public bool IsBusy
     {
         get => _busy;
-        private set => Set(ref _busy, value);
+        private set { Set(ref _busy, value); NotifyCloudControls(); }
     }
 
     public bool WantsConnection
@@ -202,6 +349,13 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
     public void LoadEditor()
     {
+        if (!IsSelfHost)
+        {
+            LaunchAtLogin = LaunchAtLoginAvailable && _startup.IsEnabled();
+            RefreshCredential();
+            ProjectLiveState();
+            return;
+        }
         var loaded = _settings.Load();
         SettingsRecovered = loaded.RecoveredFromCorruption;
         SettingsWarning = loaded.RecoveredFromCorruption
@@ -231,34 +385,53 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
     public void ProjectLiveState()
     {
-        var phase = _agent.Relay.Phase;
-        var error = _agent.Relay.LastError;
+        if (!IsSelfHost)
+        {
+            var host = _host!;
+            WantsConnection = host.CloudWantsConnection;
+            HasCredential = host.CloudHasIdentity;
+            Headline = host.ActiveMode == DesktopMode.Blocked ? "Connection mode needs recovery." :
+                host.CloudSetupFailed ? "Cloud identity needs recovery." :
+                !host.CloudConfigured ? "Mote Cloud is unavailable." :
+                !HasCredential ? "Pair this device with Mote Cloud." : StatusCopy.Headline(host.Phase, host.LastError);
+            Detail = host.ActiveMode == DesktopMode.Blocked ? "Choose Self-host or an available Cloud mode, then restart." :
+                host.CloudSetupFailed ? "The stored Cloud identity could not be read." :
+                !host.CloudConfigured ? "No trusted Cloud service is configured in this build." :
+                !HasCredential ? "Start or resume pairing and scan the QR with Mote on iPhone." :
+                host.Phase == ConnectionPhase.Error ? "Cloud connection needs attention; no Self-host fallback." :
+                "Cloud uses its own device identity and connection settings.";
+            ConnectionButton = StatusCopy.OffersDisconnect(WantsConnection, host.Phase, HasCredential) ? "Disconnect" : "Connect";
+            return;
+        }
+        var phase = Legacy.Relay.Phase;
+        var error = Legacy.Relay.LastError;
         var settings = _settings.Load().Settings;
         WantsConnection = settings.WantsConnection;
-        var pairingPhase = _agent.Pairing.Phase;
+        var pairingPhase = Legacy.Pairing.Phase;
         Headline = StatusCopy.Headline(phase, error);
         Detail = StatusCopy.Detail(phase, error);
         ShowCredentialReplacement = StatusCopy.OffersCredentialReplacement(phase, error);
         ShowDisabledHelp = phase == ConnectionPhase.Disabled || error == RelayCloseReason.DeviceDisabled;
         ShowCompatibilityHelp = error == RelayCloseReason.UnsupportedVersion;
         PairingActive = PairingCopy.IsActive(pairingPhase);
-        PairingMessage = PairingCopy.For(pairingPhase, _agent.Pairing.Error);
+        PairingMessage = PairingCopy.For(pairingPhase, Legacy.Pairing.Error);
         ShowPair = !HasCredential && !PairingActive;
         NameEditable = !HasCredential && !PairingActive;
         PairedLabel = HasCredential ? "Paired" : "Not paired";
         ConnectionButton = StatusCopy.OffersDisconnect(settings.WantsConnection, phase, HasCredential)
             ? "Disconnect"
             : "Connect";
-        var roundTrip = _agent.Relay.HeartbeatRoundTripMilliseconds;
+        var roundTrip = Legacy.Relay.HeartbeatRoundTripMilliseconds;
         HeartbeatText = roundTrip is null ? "—" : roundTrip + " ms";
         DeviceId = settings.DeviceId;
     }
 
     public void RefreshCredential()
     {
+        if (!IsSelfHost) { HasCredential = _host!.CloudHasIdentity; return; }
         try
         {
-            HasCredential = !string.IsNullOrEmpty(_agent.Credentials.Read());
+            HasCredential = !string.IsNullOrEmpty(Legacy.Credentials.Read());
         }
         catch (CredentialStoreException)
         {
@@ -269,6 +442,21 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
     public async Task<ConnectResult> ConnectOrDisconnectAsync()
     {
+        if (!IsSelfHost)
+        {
+            if (IsBusy) return ConnectResult.Started;
+            if (!CanCloudConnect) return ConnectResult.PairingRequired;
+            IsBusy = true;
+            try
+            {
+                var host = _host!;
+                await host.SetCloudConnectionAsync(!StatusCopy.OffersDisconnect(host.CloudWantsConnection, host.Phase, host.CloudHasIdentity));
+                ProjectLiveState();
+                return ConnectResult.Started;
+            }
+            catch (Exception) { Notice = "Cloud connection setting could not be saved. Verify before restarting."; ProjectLiveState(); return ConnectResult.CredentialUnreadable; }
+            finally { IsBusy = false; }
+        }
         if (IsBusy)
         {
             return ConnectResult.Started;
@@ -278,22 +466,22 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         try
         {
             var settings = _settings.Load().Settings;
-            if (StatusCopy.OffersDisconnect(settings.WantsConnection, _agent.Relay.Phase, HasCredential))
+            if (StatusCopy.OffersDisconnect(settings.WantsConnection, Legacy.Relay.Phase, HasCredential))
             {
-                await _agent.DisconnectAsync().ConfigureAwait(true);
+                await Legacy.DisconnectAsync().ConfigureAwait(true);
                 Notice = "Disconnected. This device stays paired.";
                 ProjectLiveState();
                 return ConnectResult.Started;
             }
 
-            var saved = await _agent.SaveRelayUrlAsync(RelayUrlText).ConfigureAwait(true);
+            var saved = await Legacy.SaveRelayUrlAsync(RelayUrlText).ConfigureAwait(true);
             if (saved == RelayUrlSaveResult.Invalid)
             {
                 Notice = "Enter a valid http or https Relay URL.";
                 return ConnectResult.InvalidRelayUrl;
             }
 
-            var result = await _agent.ConnectAsync().ConfigureAwait(true);
+            var result = await Legacy.ConnectAsync().ConfigureAwait(true);
             Notice = result switch
             {
                 ConnectResult.Started => "",
@@ -313,6 +501,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
     public async Task SaveRelayUrlAsync()
     {
+        if (!IsSelfHost) return;
         if (IsBusy)
         {
             return;
@@ -321,7 +510,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         IsBusy = true;
         try
         {
-            var result = await _agent.SaveRelayUrlAsync(RelayUrlText).ConfigureAwait(true);
+            var result = await Legacy.SaveRelayUrlAsync(RelayUrlText).ConfigureAwait(true);
             Notice = result switch
             {
                 RelayUrlSaveResult.Saved => "Relay URL saved.",
@@ -344,6 +533,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
     public async Task PairAsync()
     {
+        if (!IsSelfHost) return;
         if (IsBusy || HasCredential || PairingActive)
         {
             return;
@@ -352,14 +542,14 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         IsBusy = true;
         try
         {
-            if (!_agent.TrySaveDeviceName(DeviceNameText, out var nameError))
+            if (!Legacy.TrySaveDeviceName(DeviceNameText, out var nameError))
             {
                 Notice = nameError ?? "Enter a device name.";
                 return;
             }
 
             DeviceNameText = _settings.Load().Settings.DeviceName;
-            var saved = await _agent.SaveRelayUrlAsync(RelayUrlText).ConfigureAwait(true);
+            var saved = await Legacy.SaveRelayUrlAsync(RelayUrlText).ConfigureAwait(true);
             if (saved == RelayUrlSaveResult.Invalid)
             {
                 Notice = "Save a valid Relay URL before pairing.";
@@ -368,7 +558,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
             Notice = "";
             ProjectLiveState();
-            var result = await _agent.PairAsync().ConfigureAwait(true);
+            var result = await Legacy.PairAsync().ConfigureAwait(true);
             RefreshCredential();
             DeviceNameText = _settings.Load().Settings.DeviceName;
             DeviceId = _settings.Load().Settings.DeviceId;
@@ -378,7 +568,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
                 PairingResult.Rejected => "Pairing was declined in the Dashboard.",
                 PairingResult.Expired => "The pairing request expired.",
                 PairingResult.Cancelled => "Pairing cancelled.",
-                PairingResult.Failed => PairingCopy.For(PairingPhase.Failed, _agent.Pairing.Error),
+                PairingResult.Failed => PairingCopy.For(PairingPhase.Failed, Legacy.Pairing.Error),
                 _ => throw new InvalidOperationException($"Unhandled pairing result {result}."),
             };
             ProjectLiveState();
@@ -391,7 +581,8 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
     public async Task CancelPairingAsync()
     {
-        await _agent.Pairing.CancelAsync().ConfigureAwait(true);
+        if (!IsSelfHost) return;
+        await Legacy.Pairing.CancelAsync().ConfigureAwait(true);
         RefreshCredential();
         ProjectLiveState();
         Notice = "Pairing cancelled.";
@@ -399,6 +590,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
 
     public async Task ReplaceCredentialAsync(string replacement)
     {
+        if (!IsSelfHost) return;
         if (IsBusy)
         {
             return;
@@ -408,7 +600,7 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         HeldReplacement = replacement;
         try
         {
-            var result = await _agent.ReplaceCredentialAndReconnectAsync(replacement).ConfigureAwait(true);
+            var result = await Legacy.ReplaceCredentialAndReconnectAsync(replacement).ConfigureAwait(true);
             Notice = result switch
             {
                 CredentialReplaceResult.Saved => "Credential saved. Connecting…",
@@ -449,8 +641,11 @@ public sealed class SettingsViewModel : INotifyPropertyChanged
         {
             var update = StartupRegistration.Apply(_startup, enabled);
             LaunchAtLogin = update.Enabled;
-            var settings = _settings.Load().Settings;
-            _settings.Save(settings with { LaunchAtLogin = update.Enabled });
+            if (IsSelfHost)
+            {
+                var settings = _settings.Load().Settings;
+                _settings.Save(settings with { LaunchAtLogin = update.Enabled });
+            }
             Notice = update.Error ?? "";
         }
         finally

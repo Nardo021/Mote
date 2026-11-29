@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Threading;
 using Mote.Windows.Ui;
 
 namespace Mote.Windows;
@@ -9,6 +10,7 @@ public partial class SettingsWindow : Window
     private readonly Action _hideRequested;
     private bool _allowClose;
     private bool _suppressLaunch;
+    private readonly DispatcherTimer _cloudPoll = new() { Interval = TimeSpan.FromSeconds(2) };
 
     public SettingsWindow(SettingsViewModel model, Action hideRequested)
     {
@@ -17,6 +19,12 @@ public partial class SettingsWindow : Window
         InitializeComponent();
         DataContext = model;
         Closing += OnClosing;
+        IsVisibleChanged += (_, _) =>
+        {
+            _model.SetCloudPairingVisible(IsVisible);
+            if (IsVisible) _cloudPoll.Start(); else _cloudPoll.Stop();
+        };
+        _cloudPoll.Tick += async (_, _) => await _model.PollCloudPairingAsync();
     }
 
     public void SyncFromModel()
@@ -29,7 +37,7 @@ public partial class SettingsWindow : Window
 
     public void ClearCredentialInput() => CredentialBox.Clear();
 
-    public void AllowClose() => _allowClose = true;
+    public void AllowClose() { _allowClose = true; _cloudPoll.Stop(); _model.SetCloudPairingVisible(false); }
 
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
@@ -43,6 +51,12 @@ public partial class SettingsWindow : Window
         Hide();
         _hideRequested();
     }
+
+    private void OnSelectCloud(object sender, RoutedEventArgs e) => _model.SelectMode(true);
+    private void OnSelectSelfHost(object sender, RoutedEventArgs e) => _model.SelectMode(false);
+
+    private async void OnCloudPair(object sender, RoutedEventArgs e) => await _model.BeginCloudPairingAsync();
+    private async void OnCloudCancel(object sender, RoutedEventArgs e) => await _model.CancelCloudPairingAsync();
 
     private async void OnSaveUrl(object sender, RoutedEventArgs e)
     {
