@@ -31,6 +31,9 @@
     "test",
     "src/worker/index.ts",
     "src/cloud/cloudWorker.ts",
-    "src/cloud/tenantDurableObject.ts"
+    "src/cloud/tenantDurableObject.ts",
+    "src/cloud/nativeBetaWorker.ts",
+    "src/cloud/nativeBetaQuotaObject.ts",
+    "src/cloud/nativeBetaGatewayWorker.ts"
   ]
 }

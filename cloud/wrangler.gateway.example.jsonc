@@ -1,0 +1,23 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "mote-cloud-staging-gateway",
+  "main": "../relay/src/cloud/stagingGateway.ts",
+  "compatibility_date": "2026-09-28",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "workers_dev": false,
+  "preview_urls": false,
+  "vars": {
+    "MOTE_GATEWAY_ENABLED": "false",
+    "MOTE_GATEWAY_HOST": "mote-staging.yanze.me",
+    "MOTE_ACCESS_ISSUER": "",
+    "MOTE_ACCESS_AUD": ""
+  },
+  "services": [
+    {
+      "binding": "MOTE_CLOUD",
+      "service": "mote-cloud-staging"
+    }
+  ]
+}

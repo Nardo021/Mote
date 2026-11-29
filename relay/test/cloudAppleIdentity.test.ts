@@ -29,7 +29,7 @@ function jwt(overrides: Record<string, unknown> = {}, header: Record<string, unk
   return `${data}.${sign("RSA-SHA256", Buffer.from(data), privateKey).toString("base64url")}`;
 }
 
-const settings = { audience, expectedNonceHash: hashAppleNonce(nonce), nowSec };
+const settings = { audience, expectedNonceHash: hashAppleNonce(nonce), now: () => nowSec * 1000 };
 
 test("verifies genuine RS256 JWT with Apple issuer, audience and server nonce", async () => {
   assert.deepEqual(await verifyAppleIdentityToken(jwt(), keys, settings), {
