@@ -132,7 +132,11 @@ function connect(id,credential){
       if(response.statusCode!==101){socket.destroy();reject(new Error("Not upgraded"));return;}
       sockets.add(socket);socket.once("close",()=>sockets.delete(socket));resolve(new NativeWs(socket,head));
     });
-    r.once("response",res=>{res.resume();reject(new Error("WebSocket HTTP "+res.statusCode));});
+    r.once("response",res=>{
+      const chunks=[];
+      res.on("data",chunk=>chunks.push(chunk));
+      res.on("end",()=>reject(new Error("WebSocket HTTP "+res.statusCode+" "+Buffer.concat(chunks).toString("utf8"))));
+    });
     r.once("error",reject);r.end();
   });
 }
@@ -142,7 +146,7 @@ async function call(path,{method="GET",token,body,peer="flow",fault}={}){
     "X-Mote-Staging-Gate":"spoofed","X-Forwarded-For":"198.51.100.1","X-Mote-CI-Peer":peer,...(fault?{"X-Mote-CI-Fault":fault}:{}),
   },...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.timeout(15000)});
   const text=await r.text();
-  return {status:r.status,body:text?JSON.parse(text):null,retry:r.headers.get("Retry-After")};
+  return {status:r.status,body:text?JSON.parse(text):null,retry:r.headers.get("Retry-After"),witness:r.headers.get("X-Mote-CI-SQL-Witness")};
 }
 async function startWorker(){
   worker=spawn(process.execPath,[wrangler,"dev","--config",gateway,"--config",backend,"--local","--ip","127.0.0.1","--port",String(port),"--persist-to",state],{cwd:root,env,detached:true,stdio:["ignore","pipe","pipe"]});
@@ -244,8 +248,16 @@ async function main(){
   assert.equal(ticketB.status,201);
   assert.equal((await call("/cloud/v1/pairings/"+ticketB.body.ticketId+"/approve",{method:"POST",token:b.accessToken,body:{claimSecret:ticketB.body.claimSecret,confirmedCode:ticketB.body.verificationCode}})).status,200);
   const held=await Promise.all(Array.from({length:16},()=>connect(idB,secretB)));
-  try{await assert.rejects(connect(idB,secretB),/WebSocket HTTP 429/);}
-  finally{for(const s of held)s.close();}
+  assert.equal(held.length,16);
+  let denied=null;
+  try{await connect(idB,secretB);}catch(error){denied=error;}
+  try{
+    assert.ok(denied instanceof Error,"17th socket must be rejected");
+    const marker="WebSocket HTTP 429 ";
+    assert.equal(denied.message.startsWith(marker),true,denied.message);
+    assert.deepEqual(JSON.parse(denied.message.slice(marker.length)),{error:"connection_limit"});
+    console.log("NATIVE_BETA_CONNECTION_LIMIT_WITNESS "+denied.message.slice(marker.length));
+  }finally{for(const s of held)s.close();}
   await Promise.all(held.map(s=>waitClosed(s)));
   // Deterministically schedule nine production message handlers together;
   // no fixture bypass for the queue implementation itself.
@@ -302,6 +314,8 @@ async function main(){
   // first valid request. Exact 60/120 counts below prove no partial charge.
   const failed=await call("/cloud/v1/health",{peer:"a",fault:"quota-sql"});
   assert.equal(failed.status,503,"real SQLite fault must fail closed");
+  assert.equal(failed.witness,"installed,fired,rolled-back","trigger install, fire and rollback must be witnessed");
+  console.log("NATIVE_BETA_SQL_ROLLBACK_WITNESS "+failed.witness);
   const aOut=await batch("a",70);
   assert.equal(aOut.filter(x=>x.status===200).length,60);
   assert.equal(aOut.filter(x=>x.status===429).length,10);

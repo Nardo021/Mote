@@ -1,0 +1,33 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "mote-cloud-native-gateway",
+  "main": "../relay/src/cloud/nativeBetaGatewayWorker.ts",
+  "compatibility_date": "2026-09-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "vars": {
+    "MOTE_NATIVE_GATEWAY_ENABLED": "false",
+    "MOTE_NATIVE_GATEWAY_HOST": "native-staging.invalid"
+  },
+  "services": [
+    {
+      "binding": "MOTE_NATIVE_CLOUD",
+      "service": "mote-cloud-native-staging"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MOTE_NATIVE_QUOTA",
+        "class_name": "NativeBetaQuota"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "native-quota-staging-v1",
+      "new_sqlite_classes": ["NativeBetaQuota"]
+    }
+  ]
+}

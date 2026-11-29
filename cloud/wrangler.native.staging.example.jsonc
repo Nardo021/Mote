@@ -1,0 +1,36 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "mote-cloud-native-staging",
+  "main": "../relay/src/cloud/nativeBetaWorker.ts",
+  "compatibility_date": "2026-09-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "vars": {
+    "MOTE_CLOUD_STAGING_ENABLED": "false",
+    "APPLE_CLIENT_ID": "me.yanze.mote.ios"
+  },
+  "d1_databases": [
+    {
+      "binding": "CLOUD_DB",
+      "database_name": "mote-cloud-staging",
+      "database_id": "00000000-0000-4000-8000-0000000000d1",
+      "migrations_dir": "migrations",
+      "migrations_table": "d1_migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CLOUD_TENANTS",
+        "class_name": "NativeBetaCloudTenant"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "native-staging-v1",
+      "new_sqlite_classes": ["NativeBetaCloudTenant"]
+    }
+  ]
+}

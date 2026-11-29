@@ -14,7 +14,7 @@ function gate(path) {
   return path.startsWith(".github/workflows/") ||
     path === "scripts/ci-scope.mjs" || path === "scripts/ci-scope.test.mjs" ||
     path === "docs/development-gates.md" ||
-    /^cloud\/scripts\/(?:check-staging-preflight|deploy-disabled-.+|verify-staging-d1|ci-evidence(?:\.test)?)\.mjs$/.test(path);
+    /^cloud\/scripts\/(?:check-staging-preflight|deploy-disabled-.+|verify-staging-d1|ci-evidence(?:\.test)?|native-beta-evidence(?:\.test)?)\.mjs$/.test(path);
 }
 function allowed(path) {
   return typeof path === "string" && !gate(path) && (exact.has(path) ||
