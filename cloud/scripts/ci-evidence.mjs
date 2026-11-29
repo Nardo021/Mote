@@ -21,7 +21,7 @@ export function workflowJobs(yaml) {
   for (const line of yaml.split(/\r?\n/)) {
     const id = line.match(/^  ([A-Za-z0-9_-]+):\s*$/);
     if (id) {
-      current = { id: id[1], name: null, uses: null, steps: [] };
+      current = { id: id[1], name: null, uses: null, with: null, inWith: false, steps: [], stepIf: [] };
       jobs.push(current);
       inSteps = false;
       continue;
@@ -32,13 +32,39 @@ export function workflowJobs(yaml) {
       if (name && current.name === null) { current.name = name[1].trim(); continue; }
       const uses = line.match(/^    uses:\s+(\S+)/);
       if (uses && current.uses === null) { current.uses = uses[1]; continue; }
+      if (/^    with:\s*$/.test(line)) { current.with = {}; current.inWith = true; continue; }
+      if (current.inWith) {
+        const input = line.match(/^      ([A-Za-z0-9_]+):\s+(\S+)\s*$/);
+        if (input) { current.with[input[1]] = input[2]; continue; }
+        current.inWith = false;
+      }
       if (/^    steps:\s*$/.test(line)) inSteps = true;
       continue;
     }
     const step = line.match(/^      - name:\s+(.+)$/);
-    if (step) current.steps.push(step[1].trim());
+    if (step) { current.steps.push(step[1].trim()); current.stepIf.push(null); continue; }
+    const condition = line.match(/^        if:\s+(.+)$/);
+    if (condition && current.stepIf.length > 0 && current.stepIf.at(-1) === null) current.stepIf[current.stepIf.length - 1] = condition[1].trim();
   }
   return jobs.filter((job) => job.name);
+}
+
+const RELEASE_JOB = "Windows Release Artifact / Windows release artifact";
+const REVIEWED_RELEASE_SKIP = {
+  "Refuse an unsigned official build": "inputs.mode == 'production'",
+  "Test": "github.event_name == 'workflow_dispatch' || inputs.run_tests == true",
+  "Upload production artifact": "inputs.mode == 'production'",
+};
+
+function releaseCall(yaml) {
+  return workflowJobs(yaml).find((job) => job.uses === "./.github/workflows/build-windows-release.yml")?.with ?? null;
+}
+
+function reviewedReleaseSkip(apiName, stepName, stepIf, call, eventName) {
+  if (apiName !== RELEASE_JOB || REVIEWED_RELEASE_SKIP[stepName] !== stepIf) return false;
+  if (call?.mode !== "test" || call?.run_tests !== "false") return false;
+  if (stepName === "Test" && eventName !== "push" && eventName !== "pull_request") return false;
+  return true;
 }
 
 function sameBytes(left, right) {
@@ -64,10 +90,12 @@ export function assessDeploymentEvidence(input) {
     if (matches.length !== 1 || !sameBytes(matches[0].mainBytes, matches[0].headBytes)) errors.push("workflow bytes " + path);
   }
   const ci = files.find((file) => file?.path === ".github/workflows/ci.yml");
+  const call = releaseCall(ci?.mainBytes ?? "");
   const seen = new Set();
   for (const job of workflowJobs(ci?.mainBytes ?? "")) {
     let apiName = job.name;
     let steps = job.steps;
+    let stepIf = job.stepIf;
     if (job.uses) {
       const path = job.uses.replace(/^\.\//, "");
       const calledFile = files.find((file) => file?.path === path);
@@ -78,6 +106,7 @@ export function assessDeploymentEvidence(input) {
       }
       apiName = job.name + " / " + called[0].name;
       steps = called[0].steps;
+      stepIf = called[0].stepIf;
     }
     seen.add(apiName);
     const found = jobs.filter((candidate) => candidate?.name === apiName);
@@ -85,9 +114,17 @@ export function assessDeploymentEvidence(input) {
       errors.push("job " + apiName);
       continue;
     }
-    for (const stepName of steps) {
-      const succeeded = (found[0].steps ?? []).filter((step) => step?.name === stepName && step.conclusion === "success");
-      if (succeeded.length !== 1) errors.push("step " + apiName + " / " + stepName);
+    const reported = found[0].steps ?? [];
+    const named = new Set(steps);
+    for (const step of reported) {
+      if (step?.conclusion === "skipped" && !named.has(step?.name)) errors.push("unexpected skipped " + apiName + " / " + step?.name);
+    }
+    for (let index = 0; index < steps.length; index += 1) {
+      const stepName = steps[index];
+      const wanted = reviewedReleaseSkip(apiName, stepName, stepIf[index], call, run?.event) ? "skipped" : "success";
+      const matched = reported.filter((step) => step?.name === stepName && step.conclusion === wanted);
+      const other = reported.filter((step) => step?.name === stepName && step.conclusion !== wanted);
+      if (matched.length !== 1 || other.length !== 0) errors.push("step " + apiName + " / " + stepName);
     }
   }
   for (const name of REQUIRED_JOBS) if (!seen.has(name)) errors.push("workflow missing " + name);

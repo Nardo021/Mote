@@ -1,6 +1,6 @@
 # M2 native client contract
 
-Local client integration against the M1 server on mote-v2 `18a0fba5d8807749d9c9077e9e8c2ab0aafa6aaa`. No new authentication protocol, origin, migration, or deployment.
+Native client contract now on mote-v2 `a836c1869b1633f46b9b1477520a347ad29c3a35`. No new authentication protocol, origin, migration, or deployment. Remote readiness is a separate document and does not enable the gateway.
 
 ## Joint flow
 

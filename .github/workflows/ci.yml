@@ -228,6 +228,9 @@ jobs:
           node --check cloud/scripts/deploy-disabled-staging.mjs
           node --check cloud/scripts/deploy-disabled-private-stack.mjs
           node cloud/scripts/deploy-disabled-private-stack.mjs --check-config
+          node --check cloud/scripts/deploy-disabled-native-stack.mjs
+          node --test cloud/scripts/deploy-disabled-native-stack.test.mjs cloud/scripts/native-beta-evidence.test.mjs
+          node cloud/scripts/deploy-disabled-native-stack.mjs --check-config
           node cloud/scripts/check-staging-preflight.mjs
       - name: Bundle staged Cloud Worker without bindings or deployment
         run: npx wrangler deploy --config cloud/wrangler.ci.jsonc --dry-run --outdir dist/cloud
@@ -237,6 +240,8 @@ jobs:
         run: |
           npx wrangler deploy --config cloud/wrangler.native.ci.jsonc --dry-run --outdir dist/cloud-native
           npx wrangler deploy --config cloud/wrangler.native-gateway.ci.jsonc --dry-run --outdir dist/cloud-native-gateway
+          npx wrangler deploy --config cloud/wrangler.native.staging.example.jsonc --dry-run --outdir dist/cloud-native-staging
+          npx wrangler deploy --config cloud/wrangler.native-gateway.staging.example.jsonc --dry-run --outdir dist/cloud-native-gateway-staging
       - name: Verify local Cloud Worker rejects traffic when disabled
         shell: bash
         run: |

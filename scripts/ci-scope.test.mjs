@@ -6,7 +6,7 @@ const event={number:12,action:"synchronize",pull_request:{draft:true,
  head:{ref:"feature/mote-private-staging-gateway-20261128",sha:"a".repeat(40),repo:{full_name:"Nardo021/Mote"}},
  base:{sha:base,repo:{full_name:"Nardo021/Mote"}},labels:[]}};
 const paths=["relay/src/cloud/nativeBetaGateway.ts","cloud/scripts/test-native-beta-local.mjs","relay/tsconfig.json"];
-const gates=[".github/workflows/ci.yml",".github/workflows/deploy-cloudflare.yml","scripts/ci-scope.mjs","scripts/ci-scope.test.mjs","docs/development-gates.md","cloud/scripts/deploy-disabled-private-stack.mjs","cloud/scripts/deploy-disabled-staging.mjs","cloud/scripts/check-staging-preflight.mjs","cloud/scripts/verify-staging-d1.mjs","cloud/scripts/ci-evidence.mjs","cloud/scripts/ci-evidence.test.mjs"];
+const gates=[".github/workflows/ci.yml",".github/workflows/deploy-cloudflare.yml","scripts/ci-scope.mjs","scripts/ci-scope.test.mjs","docs/development-gates.md","cloud/scripts/deploy-disabled-private-stack.mjs","cloud/scripts/deploy-disabled-staging.mjs","cloud/scripts/deploy-disabled-native-stack.mjs","cloud/scripts/deploy-disabled-native-stack.test.mjs","cloud/scripts/check-staging-preflight.mjs","cloud/scripts/verify-staging-d1.mjs","cloud/scripts/ci-evidence.mjs","cloud/scripts/ci-evidence.test.mjs","cloud/scripts/native-beta-evidence.test.mjs"];
 test("only known native draft scope is eligible",()=>{
  assert.equal(classify("pull_request",event,paths),"native-draft");
  for(const path of gates)assert.equal(classify("pull_request",event,[path]),"full");
