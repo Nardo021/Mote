@@ -50,8 +50,8 @@ async function boundedKeys(issuer: string, fetcher: typeof fetch): Promise<unkno
     throw new Error("invalid keyset");
   return document.keys as unknown[];
 }
-async function verify(token: string, issuer: string, audience: string, now: number, fetcher: typeof fetch): Promise<boolean> {
-  if (token.length > 16_384) return false;
+async function verify(token: string, issuer: string, audience: string, now: () => number, fetcher: typeof fetch): Promise<boolean> {
+  if (token.length > 16_384 || typeof now !== "function") return false;
   const parts = token.split(".");
   const [head, payload, sig] = parts;
   if (parts.length !== 3 || !head || !payload || !sig || !TOKEN.test(sig)) return false;
@@ -64,9 +64,7 @@ async function verify(token: string, issuer: string, audience: string, now: numb
   if (iss !== issuer || !Array.isArray(aud) || !aud.includes(audience) ||
       type !== "app" || typeof sub !== "string" || sub.length < 1 || sub.length > 256 ||
       !Number.isSafeInteger(iat) || !Number.isSafeInteger(exp) ||
-      Number(iat) > now + 30 || Number(exp) <= now || Number(exp) <= Number(iat) ||
-      Number(exp) - Number(iat) > 86400 ||
-      (nbf !== undefined && (!Number.isSafeInteger(nbf) || Number(nbf) > now))) return false;
+      Number(exp) <= Number(iat) || Number(exp) - Number(iat) > 86400) return false;
   const keys = (await boundedKeys(issuer, fetcher)).filter(k => object(k) && k.kid === header.kid);
   const key = keys[0];
   if (keys.length !== 1 || !object(key) || key.kty !== "RSA" ||
@@ -76,8 +74,13 @@ async function verify(token: string, issuer: string, audience: string, now: numb
   const publicKey = await crypto.subtle.importKey("jwk",
     { kty: "RSA", n: key.n, e: key.e, alg: "RS256", ext: true },
     { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
-  return crypto.subtle.verify("RSASSA-PKCS1-v1_5", publicKey,
+  const verified = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", publicKey,
     Buffer.from(sig, "base64url"), new TextEncoder().encode(head + "." + payload));
+  if (!verified) return false;
+  const nowSec = Math.floor(now() / 1000);
+  if (!Number.isSafeInteger(nowSec) || nowSec <= 0) return false;
+  return Number(iat) <= nowSec + 30 && Number(exp) > nowSec &&
+    (nbf === undefined || (Number.isSafeInteger(nbf) && Number(nbf) <= nowSec));
 }
 
 export function createStagingGateway(deps: Dependencies = {}) {
@@ -102,7 +105,7 @@ export function createStagingGateway(deps: Dependencies = {}) {
     const jwt = request.headers.get("Cf-Access-Jwt-Assertion");
     if (!jwt) return reply(403);
     try {
-      if (!await verify(jwt, issuer, aud, Math.floor((deps.now ?? Date.now)()/1000), deps.fetchKeys ?? fetch))
+      if (!await verify(jwt, issuer, aud, deps.now ?? Date.now, deps.fetchKeys ?? fetch))
         return reply(403);
     } catch { return reply(403); }
 

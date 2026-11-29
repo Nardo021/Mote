@@ -35,6 +35,8 @@ jobs:
         run: npm test --prefix relay
       - name: Native beta operator provisioning (synthetic only)
         run: node --test cloud/scripts/issue-private-beta-invitation.test.mjs
+      - name: CI evidence fail-closed rules
+        run: node --test cloud/scripts/ci-evidence.test.mjs
       - name: Typecheck
         run: npm run typecheck --prefix relay
 

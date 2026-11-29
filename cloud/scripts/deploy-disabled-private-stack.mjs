@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { assessDeploymentEvidence, collectCiEvidence } from "./ci-evidence.mjs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -19,9 +20,6 @@ const backendConfig = join(root, "cloud/wrangler.staging.jsonc");
 const gatewayConfig = join(root, "cloud/wrangler.gateway.example.jsonc");
 const preflight = join(root, "cloud/scripts/check-staging-preflight.mjs");
 const wrangler = join(root, "node_modules/wrangler/bin/wrangler.js");
-const jobs = new Set(["Relay / Protocol", "Dashboard", "Cloudflare Worker", "macOS", "Windows",
-  "Windows E2E", "Mote Cloud staging / bundle (dry-run)", "iOS / native bootstrap",
-  "Repository consistency", "Windows Release Artifact / Windows release artifact"]);
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const hex = /^[a-f0-9]{32}$/i;
 const readJson = path => JSON.parse(readFileSync(path, "utf8"));
@@ -87,21 +85,14 @@ async function main() {
   assert.equal(ci.status, "completed");
   assert.equal(ci.conclusion, "success");
   const actualJobs = JSON.parse(run("gh", ["api",runPath+"/jobs?filter=latest&per_page=100"], true));
-  assert.ok(actualJobs.total_count === jobs.size && actualJobs.jobs.length === jobs.size &&
-    actualJobs.jobs.every(j=>jobs.has(j.name) && j.status==="completed" && j.conclusion==="success") &&
-    new Set(actualJobs.jobs.map(j=>j.name)).size === jobs.size, "Expected exact ten green CI jobs");
-  // The build must also be the gateway-capable revision and prove real E2E.
-  for (const [name, marker] of [
-    ["Mote Cloud staging / bundle (dry-run)", "CLOUD_GATEWAY_SERVICE_BINDING_PASS:"],
-    ["Windows E2E", "CLOUD_WINDOWS_WORKER_TLS_PASS:"],
-  ]) {
-    const job = actualJobs.jobs.find(j=>j.name===name);
-    const logs = run("gh", ["run","view",runId,"--repo","Nardo021/Mote","--job",String(job.id),"--log"],true);
-    // Anchor to emitted marker rather than the echoed shell command or source.
-    assert.ok(logs.split(/\r?\n/).some(line=>line.includes(marker) &&
-      /(?:^|\s)\d{4}-\d\d-\d\dT[^ ]+Z\s+CLOUD_(?:GATEWAY_SERVICE_BINDING|WINDOWS_WORKER_TLS)_PASS:/.test(line)),
-      "Missing executed E2E marker: " + name);
-  }
+  const evidence = await collectCiEvidence({
+    headSha: sha, run: ci, jobs: actualJobs,
+    localScript: readFileSync(fileURLToPath(import.meta.url), "utf8"),
+    scriptPath: "cloud/scripts/deploy-disabled-private-stack.mjs",
+    read: (args) => run("gh", args, true),
+  });
+  const verdict = assessDeploymentEvidence(evidence);
+  assert.equal(verdict.ok, true, "Untrusted CI evidence: " + verdict.errors.join("; "));
   assertConfig();
   assert.ok(existsSync(wrangler), "Run npm ci and npm ci --prefix relay first");
 

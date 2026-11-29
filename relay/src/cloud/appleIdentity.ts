@@ -60,7 +60,8 @@ export async function verifyAppleIdentityToken(
   options: Readonly<{
     audience: string;
     expectedNonceHash: string;
-    nowSec: number;
+    /** Sampled only after signature verification so a slow JWKS fetch cannot extend exp/iat/nbf. */
+    now: () => number;
   }>,
 ): Promise<VerifiedAppleIdentity> {
   if (
@@ -69,7 +70,7 @@ export async function verifyAppleIdentityToken(
     token.length > MAX_TOKEN_LENGTH ||
     !/^[0-9a-f]{64}$/i.test(options.expectedNonceHash) ||
     !options.audience ||
-    !Number.isSafeInteger(options.nowSec)
+    typeof options.now !== "function"
   ) {
     throw new AppleIdentityError();
   }
@@ -125,17 +126,20 @@ export async function verifyAppleIdentityToken(
     throw new AppleIdentityError("Apple signature validation failed.");
   }
 
+  const nowMs = options.now();
+  if (!Number.isSafeInteger(nowMs) || nowMs <= 0) throw new AppleIdentityError();
+  const nowSec = Math.floor(nowMs / 1000);
   const { iss, aud, sub, iat, exp, nbf, nonce } = claims;
   if (
     iss !== ISSUER ||
     aud !== options.audience ||
     typeof sub !== "string" || sub.length < 1 || sub.length > 256 ||
     !Number.isSafeInteger(iat) || !Number.isSafeInteger(exp) ||
-    Number(iat) > options.nowSec + MAX_CLOCK_SKEW_SEC ||
-    Number(exp) <= options.nowSec ||
+    Number(iat) > nowSec + MAX_CLOCK_SKEW_SEC ||
+    Number(exp) <= nowSec ||
     Number(exp) - Number(iat) > 24 * 60 * 60 ||
     (nbf !== undefined &&
-      (!Number.isSafeInteger(nbf) || Number(nbf) > options.nowSec + MAX_CLOCK_SKEW_SEC)) ||
+      (!Number.isSafeInteger(nbf) || Number(nbf) > nowSec + MAX_CLOCK_SKEW_SEC)) ||
     typeof nonce !== "string" ||
     nonce.length < 16 || nonce.length > 512
   ) {

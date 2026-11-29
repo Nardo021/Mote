@@ -5,6 +5,7 @@ import type { CommandMessage, CommandResultMessage } from "../protocol/messages.
 import { PROTOCOL_VERSION } from "../protocol/protocolVersion.js";
 import { isUuid } from "../utils/ids.js";
 import type { CloudD1Database } from "./identityRepository.js";
+import { isolatedClause, legacySchemaMode } from "./legacySchema.js";
 import {
   authorizeCloudCommandAdmission,
   authorizeCloudDeviceAdmission,
@@ -129,15 +130,27 @@ export class CloudTenantRealtime {
   private async matchesD1(a: CloudSocketAttachment): Promise<boolean> {
     if (!a.credentialHash || !a.authenticatedDeviceId || (a.nativeBeta === true) !== this.nativeBeta) return false;
     if (this.nativeBeta) return nativeDeviceDigestMatches(this.db,a.authenticatedDeviceId,this.ownerAccountId,a.credentialHash,this.now());
-    const row = await this.db.prepare(
-      `SELECT d.id FROM cloud_devices d
-       INNER JOIN cloud_accounts acc ON acc.id = d.owner_account_id
-       WHERE d.id = ? AND d.owner_account_id = ?
-         AND d.credential_hash = ? AND d.status = 'active'
-         AND acc.status = 'active'`,
-    ).bind(a.authenticatedDeviceId, this.ownerAccountId, a.credentialHash)
-      .first<{ id: string }>();
-    return row?.id === a.authenticatedDeviceId;
+    try {
+      const legacyOnly = isolatedClause(await legacySchemaMode(this.db), `
+         AND NOT EXISTS (
+           SELECT 1 FROM cloud_pairing_tickets t
+           WHERE t.device_id = d.id AND t.beta_start_hash IS NOT NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM cloud_beta_invitations b WHERE b.apple_subject = acc.apple_subject
+         )`);
+      const row = await this.db.prepare(
+        `SELECT d.id FROM cloud_devices d
+         INNER JOIN cloud_accounts acc ON acc.id = d.owner_account_id
+         WHERE d.id = ? AND d.owner_account_id = ?
+           AND d.credential_hash = ? AND d.status = 'active'
+           AND acc.status = 'active'${legacyOnly}`,
+      ).bind(a.authenticatedDeviceId, this.ownerAccountId, a.credentialHash)
+        .first<{ id: string }>();
+      return row?.id === a.authenticatedDeviceId;
+    } catch {
+      return false;
+    }
   }
 
   async onMessage(socket: CloudRealtimeSocket, raw: string | ArrayBuffer): Promise<void> {
@@ -177,9 +190,15 @@ export class CloudTenantRealtime {
         this.disconnect(socket, 4401, "invalid_credentials");
         return;
       }
-      const verified = this.nativeBeta
-        ? await authorizeNativeCloudDeviceAdmission(this.db,a.expectedDeviceId,parsed.message.credential,this.now())
-        : await authorizeCloudDeviceAdmission(this.db,a.expectedDeviceId,parsed.message.credential);
+      let verified;
+      try {
+        verified = this.nativeBeta
+          ? await authorizeNativeCloudDeviceAdmission(this.db,a.expectedDeviceId,parsed.message.credential,this.now())
+          : await authorizeCloudDeviceAdmission(this.db,a.expectedDeviceId,parsed.message.credential);
+      } catch {
+        this.disconnect(socket, 4401, "invalid_credentials");
+        return;
+      }
       if (this.closed.has(socket)) return;
       if (this.now() - a.openedAtMs > AUTH_GRACE_MS ||
           !verified || verified.tenantAccountId !== this.ownerAccountId ||

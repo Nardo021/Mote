@@ -203,6 +203,15 @@ test("refresh rotation invalidates old credentials, logout revokes, disabled acc
   } finally { raw.close(); }
 });
 
+function legacyShapedSession(raw: DatabaseSync, accountId: string) {
+  const accessToken = "L".repeat(43);
+  const refreshToken = "R".repeat(43);
+  raw.prepare(`INSERT INTO cloud_sessions
+    (id, account_id, refresh_token_hash, access_token_hash, created_at_ms, expires_at_ms, access_expires_at_ms, beta_invitation_hash)
+    VALUES ('88888888-8888-4888-8888-888888888888', ?, ?, ?, ?, ?, ?, NULL)`).run(
+    accountId, sha256(refreshToken), sha256(accessToken), nowMs, nowMs + 86_400_000, nowMs + 900_000);
+  return { accessToken, refreshToken };
+}
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
@@ -518,8 +527,9 @@ test("native beta login requires verified Apple proof and active admission, no l
     assert.equal(again.result.status, 200);
     assert.equal(again.result.body.accountId, tokens.accountId);
     assert.equal((await request("/cloud/v1/me", "GET", undefined, tokens.accessToken)).status, 200);
-    // A valid legacy session on the same admitted account cannot enter the candidate path.
-    const old = await new CloudIdentityRepository(binding).issueSession(tokens.accountId, nowMs);
+    // Legacy issuance is refused, and a leftover legacy-shaped session still cannot enter the candidate path.
+    assert.equal(await new CloudIdentityRepository(binding).issueSession(tokens.accountId, nowMs), null);
+    const old = legacyShapedSession(raw, tokens.accountId);
     assert.equal((await request("/cloud/v1/me", "GET", undefined, old.accessToken)).status, 401);
     assert.equal((await request("/cloud/v1/session/refresh", "POST", { refreshToken: old.refreshToken })).status, 401);
     assert.equal((await request("/cloud/v1/pairings", "POST", {})).status, 404);
@@ -587,7 +597,8 @@ test("native HTTP flow enforces invitation, start, intended owner, polling and d
     const a=await login("native-http-a"),b=await login("native-http-b");
     const pc=desktopRegistration();
     const startPath="/cloud/v1/pairings/start";
-    const legacy=await new CloudIdentityRepository(binding).issueSession(a.accountId,nowMs);
+    assert.equal(await new CloudIdentityRepository(binding).issueSession(a.accountId,nowMs), null);
+    const legacy=legacyShapedSession(raw, a.accountId);
     assert.equal((await request(startPath,"POST",undefined,legacy.accessToken)).status,401);
     assert.equal((await request(startPath,"POST")).status,401);
     assert.equal((await request("/cloud/v1/pairings","POST",pc.registration)).status,400);

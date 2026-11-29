@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isUuid } from "../utils/ids.js";
 import type { CloudD1Database } from "./identityRepository.js";
+import { isolatedClause, legacySchemaMode, LegacySchemaError } from "./legacySchema.js";
 
 const HEX_DIGEST = /^[a-f0-9]{64}$/;
 const RAW_PROOF = /^[A-Za-z0-9_-]{32,128}$/;
@@ -60,9 +61,11 @@ export class CloudPairingRepository {
     }
     // A previously expired attempt may be replaced; never overwrite an approved
     // or still-pending ticket, and never replace an already registered device.
+    const mode = await legacySchemaMode(this.db);
+    const legacyOnly = isolatedClause(mode, " AND beta_start_hash IS NULL");
     await this.db.prepare(
       `UPDATE cloud_pairing_tickets SET status = 'expired'
-       WHERE device_id = ? AND status = 'pending' AND expires_at_ms <= ?`,
+       WHERE device_id = ? AND status = 'pending' AND expires_at_ms <= ?${legacyOnly}`,
     ).bind(reg.deviceId, nowMs).run();
 
     const existing = await this.db.prepare(
@@ -84,7 +87,8 @@ export class CloudPairingRepository {
         sha256(claimSecret), reg.pollSecretHash,
         reg.deviceCredentialHash, nowMs, expiresAtMs,
       ).run();
-    } catch {
+    } catch (error) {
+      if (error instanceof LegacySchemaError) throw error;
       // A concurrent ticket or duplicate ID may win; fail closed.
       return null;
     }
@@ -97,11 +101,12 @@ export class CloudPairingRepository {
   /** Owner preview requires the server-verified iOS account plus secret. */
   async preview(ticketId: string, claimSecret: string, nowMs: number): Promise<PairingPreview | null> {
     if (!isUuid(ticketId) || !RAW_PROOF.test(claimSecret) || !validTime(nowMs)) return null;
+    const legacyOnly = isolatedClause(await legacySchemaMode(this.db), " AND beta_start_hash IS NULL");
     const row = await this.db.prepare(
       `SELECT device_name, device_platform, expires_at_ms
        FROM cloud_pairing_tickets
        WHERE id = ? AND claim_secret_hash = ?
-         AND status = 'pending' AND expires_at_ms > ?`,
+         AND status = 'pending' AND expires_at_ms > ?${legacyOnly}`,
     ).bind(ticketId, sha256(claimSecret), nowMs).first<{
       device_name: string; device_platform: "macos" | "windows"; expires_at_ms: number;
     }>();
@@ -123,12 +128,13 @@ export class CloudPairingRepository {
       Promise<boolean> {
     if (!isUuid(ticketId) || !isUuid(accountId) ||
         !RAW_PROOF.test(claimSecret) || !validTime(nowMs)) return false;
+    const legacyOnly = isolatedClause(await legacySchemaMode(this.db), " AND beta_start_hash IS NULL");
     try {
       const result = await this.db.prepare(
         `UPDATE cloud_pairing_tickets
          SET status = 'approved', claimed_by_account_id = ?
          WHERE id = ? AND claim_secret_hash = ?
-           AND status = 'pending' AND expires_at_ms > ?
+           AND status = 'pending' AND expires_at_ms > ?${legacyOnly}
            AND EXISTS (SELECT 1 FROM cloud_accounts
                        WHERE id = ? AND status = 'active')
            AND NOT EXISTS (
@@ -142,7 +148,8 @@ export class CloudPairingRepository {
       // and the trigger aborts atomically on failure, so any positive count
       // means precisely one claim succeeded, whereas 0 means replay/race loss.
       return Number.isSafeInteger(result.meta.changes) && result.meta.changes > 0;
-    } catch {
+    } catch (error) {
+      if (error instanceof LegacySchemaError) throw error;
       // Trigger insertion fails transactionally on revoked/duplicate credential.
       return false;
     }
@@ -152,9 +159,10 @@ export class CloudPairingRepository {
   async cancel(ticketId: string, pollSecret: string, nowMs: number):
     Promise<"pending" | "approved" | "rejected" | "expired" | null> {
     if (!isUuid(ticketId) || !RAW_PROOF.test(pollSecret) || !validTime(nowMs)) return null;
+    const legacyOnly = isolatedClause(await legacySchemaMode(this.db), " AND beta_start_hash IS NULL");
     await this.db.prepare(
       `UPDATE cloud_pairing_tickets SET status = 'rejected'
-       WHERE id = ? AND poll_secret_hash = ? AND status = 'pending' AND expires_at_ms > ?`,
+       WHERE id = ? AND poll_secret_hash = ? AND status = 'pending' AND expires_at_ms > ?${legacyOnly}`,
     ).bind(ticketId, sha256(pollSecret), nowMs).run();
     return this.poll(ticketId, pollSecret, nowMs);
   }
@@ -163,9 +171,10 @@ export class CloudPairingRepository {
   async poll(ticketId: string, pollSecret: string, nowMs: number):
     Promise<"pending" | "approved" | "rejected" | "expired" | null> {
     if (!isUuid(ticketId) || !RAW_PROOF.test(pollSecret) || !validTime(nowMs)) return null;
+    const legacyOnly = isolatedClause(await legacySchemaMode(this.db), " AND beta_start_hash IS NULL");
     const row = await this.db.prepare(
       `SELECT status, expires_at_ms FROM cloud_pairing_tickets
-       WHERE id = ? AND poll_secret_hash = ?`,
+       WHERE id = ? AND poll_secret_hash = ?${legacyOnly}`,
     ).bind(ticketId, sha256(pollSecret)).first<{
       status: "pending" | "approved" | "rejected" | "expired"; expires_at_ms: number;
     }>();

@@ -21,6 +21,13 @@ class Statement implements CloudD1Statement {
 }
 const now=1_800_000_000_000;
 const digest=(s:string)=>createHash("sha256").update(s).digest("hex");
+function legacySession(raw: DatabaseSync, accountId: string) {
+  const accessToken = "L".repeat(43), refreshToken = "M".repeat(43);
+  raw.prepare(`INSERT INTO cloud_sessions (id, account_id, refresh_token_hash, access_token_hash, created_at_ms, expires_at_ms, access_expires_at_ms, beta_invitation_hash)
+    VALUES ('77777777-7777-4777-8777-777777777777', ?, ?, ?, ?, ?, ?, NULL)`).run(
+    accountId, digest(refreshToken), digest(accessToken), now, now + 86_400_000, now + 900_000);
+  return { accessToken, refreshToken };
+}
 const poll="p".repeat(43);
 const reg={deviceId:"44444444-4444-4444-8444-444444444444",deviceName:"PC",platform:"windows" as const,
   deviceCredentialHash:digest("d".repeat(43)),pollSecretHash:digest(poll)};
@@ -41,7 +48,8 @@ async function setup(){
 test("native pairing start requires tagged active session; one start admits one ticket",async()=>{
   const {raw,db,a,pair}=await setup();
   try{
-    const legacy=await new CloudIdentityRepository(db).issueSession(a.accountId,now);
+    assert.equal(await new CloudIdentityRepository(db).issueSession(a.accountId,now),null);
+    const legacy=legacySession(raw,a.accountId);
     assert.equal(await pair.issueStart(legacy.accessToken,now),null);
     assert.equal(await pair.issueStart("x".repeat(43),now),null);
     const start=await pair.issueStart(a.accessToken,now);assert.ok(start);
@@ -134,7 +142,8 @@ test("native device and command admission require approved bound ticket, exact p
     assert.equal(await authorizeNativeCloudDeviceAdmission(db,reg.deviceId,"x".repeat(43),now),null);
     assert.equal(await nativeDeviceDigestMatches(db,reg.deviceId,b.accountId,reg.deviceCredentialHash,now),false);
     assert.equal((await authorizeNativeCloudCommandAdmission(db,b.accessToken,reg.deviceId,"lock",now)).allowed,false);
-    const legacy=await new CloudIdentityRepository(db).issueSession(a.accountId,now);
+    assert.equal(await new CloudIdentityRepository(db).issueSession(a.accountId,now),null);
+    const legacy=legacySession(raw,a.accountId);
     assert.equal((await authorizeNativeCloudCommandAdmission(db,legacy.accessToken,reg.deviceId,"lock",now)).allowed,false);
     assert.equal((await authorizeNativeCloudCommandAdmission(db,a.accessToken,reg.deviceId,"unlock",now)).allowed,false);
     assert.equal((await authorizeNativeCloudCommandAdmission(db,a.accessToken,reg.deviceId,"lock",now,digest("wrong"))).allowed,false);

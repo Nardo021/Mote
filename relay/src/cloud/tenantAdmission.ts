@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { authorizeCloudLock, type CloudLockAuthorization } from "./authorization.js";
 import { CloudIdentityRepository, type CloudD1Database } from "./identityRepository.js";
+import { isolatedClause, legacySchemaMode } from "./legacySchema.js";
 import { isUuid } from "../utils/ids.js";
 import { NativeBetaIdentityRepository } from "./nativeBetaIdentity.js";
 
@@ -29,12 +30,20 @@ export async function authorizeCloudDeviceAdmission(
 ): Promise<VerifiedCloudDeviceAdmission | null> {
   if (!isUuid(deviceId) || !RAW_PROOF.test(rawCredential)) return null;
   const credentialHash = createHash("sha256").update(rawCredential, "utf8").digest("hex");
+  const legacyOnly = isolatedClause(await legacySchemaMode(db), `
+       AND NOT EXISTS (
+         SELECT 1 FROM cloud_pairing_tickets t
+         WHERE t.device_id = d.id AND t.beta_start_hash IS NOT NULL
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM cloud_beta_invitations b WHERE b.apple_subject = a.apple_subject
+       )`);
   const row = await db.prepare(
     `SELECT d.id, d.owner_account_id
      FROM cloud_devices d
      INNER JOIN cloud_accounts a ON a.id = d.owner_account_id
      WHERE d.id = ? AND d.credential_hash = ?
-       AND d.status = 'active' AND a.status = 'active'`,
+       AND d.status = 'active' AND a.status = 'active'${legacyOnly}`,
   ).bind(deviceId, credentialHash).first<{ id: string; owner_account_id: string }>();
   if (!row || !isUuid(row.owner_account_id)) return null;
   const admission: VerifiedCloudDeviceAdmission = Object.freeze({

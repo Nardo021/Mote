@@ -60,3 +60,21 @@ CREATE TRIGGER cloud_beta_pairing_binding_immutable
 BEFORE UPDATE OF beta_start_hash ON cloud_pairing_tickets
 WHEN NEW.beta_start_hash IS NOT OLD.beta_start_hash
 BEGIN SELECT RAISE(ABORT, 'immutable beta pairing binding'); END;
+
+-- A native ticket can be approved only for the account that created its pairing start.
+-- Application predicates are not sufficient: a direct status update is rejected too.
+CREATE TRIGGER cloud_beta_pairing_owner_consistent
+BEFORE UPDATE OF status ON cloud_pairing_tickets
+WHEN NEW.beta_start_hash IS NOT NULL
+  AND NEW.status = 'approved'
+  AND (
+    NEW.claimed_by_account_id IS NULL
+    OR NOT EXISTS (
+      SELECT 1 FROM cloud_beta_pairing_starts p
+      WHERE p.start_hash = NEW.beta_start_hash
+        AND p.account_id = NEW.claimed_by_account_id
+    )
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'native pairing owner mismatch');
+END;

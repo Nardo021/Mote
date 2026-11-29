@@ -8,14 +8,17 @@ const BASE = "207dfbd7d7da7029eb23e3233f103aca2faeccb0";
 const HEAD_REF = "feature/mote-private-staging-gateway-20261128";
 const SHA = /^[0-9a-f]{40}$/;
 const exact = new Set([
-  ".github/workflows/ci.yml",
-  "scripts/ci-scope.mjs", "scripts/ci-scope.test.mjs",
-  "docs/development-gates.md",
   "relay/tsconfig.json", "relay/tsconfig.test.json", "relay/tsconfig.worker.json",
 ]);
+function gate(path) {
+  return path.startsWith(".github/workflows/") ||
+    path === "scripts/ci-scope.mjs" || path === "scripts/ci-scope.test.mjs" ||
+    path === "docs/development-gates.md" ||
+    /^cloud\/scripts\/(?:check-staging-preflight|deploy-disabled-.+|verify-staging-d1|ci-evidence(?:\.test)?)\.mjs$/.test(path);
+}
 function allowed(path) {
-  return exact.has(path) ||
-    /^(cloud\/(fixtures|scripts|pending-migrations)\/[^/]+|cloud\/wrangler\.[^/]+\.jsonc|docs\/cloud-[^/]+\.md|relay\/src\/cloud\/[^/]+\.ts|relay\/test\/(cloudStaging|stagingGateway|nativeBeta[A-Za-z]*|privateBetaAdmission)\.test\.ts)$/.test(path);
+  return typeof path === "string" && !gate(path) && (exact.has(path) ||
+    /^(cloud\/(fixtures|scripts|pending-migrations)\/[^/]+|cloud\/wrangler\.[^/]+\.jsonc|docs\/cloud-[^/]+\.md|relay\/src\/cloud\/[^/]+\.ts|relay\/test\/(cloudStaging|stagingGateway|nativeBeta[A-Za-z]*|privateBetaAdmission)\.test\.ts)$/.test(path));
 }
 export function eligible(eventName,event) {
   const pr=event?.pull_request;
